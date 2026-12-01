@@ -91,12 +91,16 @@ var is_dead := false
 @export_group("Swimming")
 @export var swim_speed := 3.2                      # how fast it swims (m/s)
 @export var swim_pose_blend := 6.0                 # how quickly it rolls into and out of the swimming pose
+@export var swim_breath_turn := 70.0               # degrees the head turns to the side to breathe
+@export var swim_body_roll := 30.0                 # degrees the swimmer rolls onto each shoulder as it pulls
+@export var swim_back_depth := 0.0                 # metres the top of the back sits below the water surface (0 = dry back, negative = back clear of the water)
 var swimming := false                              # true while floating in deep water (set by water.gd)
 var swim_shore := Vector3.ZERO                     # where it is heading to get out (set by water.gd)
 var swim_shore_valid := false
 var water_terrain: Node = null                     # lets it stop at the edge of deep water instead of walking in (set by water.gd)
 var _g_swim := 0.0                                 # 0..1 how far into the swimming pose
 var _swim_t := 0.0
+var _swim_breath := 0.0
 var _swim_dodge := 0.0
 @export_group("")
 
@@ -1717,16 +1721,19 @@ func _goblin_animate(delta: float) -> void:
 	t_pitch += sin(_g_idle * 1.6) * deg_to_rad(1.6) * (1.0 - m)
 
 	# ---- swimming: face down in the water doing a front crawl, with the legs fluttering behind ----
+	var swim_head := 0.0
 	if swm > 0.001:
 		_swim_t = fposmod(_swim_t + delta * (0.7 + 0.12 * hs), 1.0)       # one full stroke of each arm per cycle
 		var sph := TAU * _swim_t
-		var sroll := sin(sph) * deg_to_rad(26.0)                          # the body rolls with each stroke
-		t_pitch = lerpf(t_pitch, -deg_to_rad(8.0) + sin(sph * 2.0) * deg_to_rad(3.0), swm)
-		p_pitch = lerpf(p_pitch, -deg_to_rad(74.0), swm)                  # the whole body lies out flat, legs trailing
-		t_roll = lerpf(t_roll, sroll, swm)
-		p_roll = lerpf(p_roll, -sroll * 0.6, swm)
-		t_yaw = lerpf(t_yaw, -sin(sph) * deg_to_rad(8.0), swm)
-		p_yaw = lerpf(p_yaw, 0.0, swm)
+		# The whole body is laid flat by turning the model itself (see the pivot below), so the spine stays nearly straight here.
+		# Spinning about the swim line is the twist (yaw) of the spine: the body rolls a little onto each pulling shoulder.
+		var sroll := sin(sph) * deg_to_rad(swim_body_roll)
+		t_pitch = lerpf(t_pitch, deg_to_rad(6.0), swm)                     # a slight arch so the head rides up
+		p_pitch = lerpf(p_pitch, deg_to_rad(-4.0) + sin(sph * 2.0) * deg_to_rad(2.0), swm)
+		t_roll = lerpf(t_roll, 0.0, swm)
+		p_roll = lerpf(p_roll, 0.0, swm)
+		t_yaw = lerpf(t_yaw, sroll, swm)
+		p_yaw = lerpf(p_yaw, -sroll * 0.5, swm)
 		for i in 2:
 			var fl := sin(TAU * _swim_t * 3.0 + PI * float(i))
 			th[i] = lerpf(th[i], fl * deg_to_rad(24.0) - deg_to_rad(4.0), swm)
@@ -1801,7 +1808,7 @@ func _goblin_animate(delta: float) -> void:
 		_run_w = lerpf(_run_w, 1.0, swm)
 		var ks_d := [Vector3(0.25, 0.96, 0.10), Vector3(0.25, 0.80, 0.55), Vector3(0.25, -0.10, 0.95), Vector3(0.30, -0.90, 0.30), Vector3(0.90, -0.10, -0.30), Vector3(0.55, 0.60, -0.40)]
 		var ks_f := [Vector3(0.20, 0.97, 0.05), Vector3(0.10, 0.60, 0.80), Vector3(0.10, -0.50, 0.85), Vector3(0.10, -0.95, 0.20), Vector3(0.50, -0.40, -0.75), Vector3(0.40, 0.70, -0.40)]
-		var ks_t := [0.0, 0.12, 0.40, 0.55, 0.75, 0.90, 1.0]
+		var ks_t := [0.0, 0.14, 0.42, 0.58, 0.76, 0.90, 1.0]
 		for i in 2:
 			var su := fposmod(_swim_t + 0.5 * float(i), 1.0)
 			var seg := 0
@@ -1814,10 +1821,14 @@ func _goblin_animate(delta: float) -> void:
 			var f1: Vector3 = ks_f[(seg + 1) % 6]
 			_run_d[i] = (_run_d[i] as Vector3).lerp(d0.lerp(d1, sf).normalized(), swm).normalized()
 			_run_f[i] = (_run_f[i] as Vector3).lerp(f0.lerp(f1, sf).normalized(), swm).normalized()
-		_head_pitch += swm * deg_to_rad(30.0)
-		_head_roll -= swm * sin(TAU * _swim_t) * deg_to_rad(10.0)
+		# The head rides forward looking just ahead, and turns to the side to breathe as that arm comes over the water.
+		var breath := smoothstep(0.55, 0.72, _swim_t) - smoothstep(0.88, 1.0, _swim_t)
+		_swim_breath = _gsm(22, breath, 14.0, delta)
+		swim_head = swm * _swim_breath * deg_to_rad(swim_breath_turn)
+		_head_pitch += swm * (deg_to_rad(28.0) - _swim_breath * deg_to_rad(12.0))
+		_head_roll -= swm * (sin(TAU * _swim_t) * deg_to_rad(6.0) - _swim_breath * deg_to_rad(10.0))
 	_goblin_spine(t_pitch, t_yaw, t_roll, p_pitch, p_yaw, p_roll)
-	_goblin_pose(th[0], th[1], knee[0], knee[1], ax_s[0], ax_s[1], ad_s[0], ad_s[1], ae_s[0], ae_s[1], _g_head + cos(ph) * deg_to_rad(9.0) * runk * (0.0 if state == State.ATTACKING else 1.0))
+	_goblin_pose(th[0], th[1], knee[0], knee[1], ax_s[0], ax_s[1], ad_s[0], ad_s[1], ae_s[0], ae_s[1], _g_head + swim_head + cos(ph) * deg_to_rad(9.0) * runk * (0.0 if state == State.ATTACKING else 1.0))
 
 	# Height: the body sits exactly as high as the planted foot needs, so a bent leg lowers the body and the foot stays on
 	# the ground instead of floating or sinking. In a run the body also rises and falls once per step.
@@ -1831,9 +1842,14 @@ func _goblin_animate(delta: float) -> void:
 
 	_model_pivot.scale = Vector3.ONE * _model_scale * Vector3.ONE.lerp(jelly_scale, goblin_squash_strength)
 	_model_pivot.rotation = Vector3((lean_x + lean_extra) * goblin_lean_strength + _g_hit * 0.25, twist * 0.3, lean_z * goblin_lean_strength)
+	if swm > 0.001:
+		# Lie flat: tip the whole model forward onto its front (face down, back up) and bob it a touch with each kick.
+		var flat := -deg_to_rad(88.0) + sin(TAU * _swim_t * 2.0) * deg_to_rad(2.5)
+		_model_pivot.rotation.x = lerpf(_model_pivot.rotation.x, flat, swm)
+		_model_pivot.rotation.z = lerpf(_model_pivot.rotation.z, 0.0, swm)
 	var sway := cos(ph) * (0.02 + 0.08 * k) * runk                  # weight rolls onto the planted foot
 	var idle_sway := sin(_g_idle * 0.8) * 0.012 * (1.0 - m)
-	_model_pivot.position = _feet_local + Vector3(sway + idle_sway, drop + rise_run - imp * (0.03 + 0.05 * k + 0.04 * sp) + swm * 0.26 + swm * sin(TAU * _swim_t * 2.0) * 0.02, 0.0)
+	_model_pivot.position = _feet_local + Vector3(sway + idle_sway, drop + rise_run - imp * (0.03 + 0.05 * k + 0.04 * sp) + swm * (0.7 * _model_scale * _GOBLIN_HEIGHT - swim_back_depth - 0.1) + swm * sin(TAU * _swim_t * 2.0) * 0.015, 0.0)
 
 
 ## Death: the goblin goes limp and falls over backwards (if it was shot from the front) or forwards, then fades like the old corpse did.
