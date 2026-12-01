@@ -87,6 +87,19 @@ var windup_material: StandardMaterial3D = null
 var health := 100.0
 var is_dead := false
 
+# --- swimming (water.gd sets these; the goblin swims for the nearest shore while it is in deep water) ---
+@export_group("Swimming")
+@export var swim_speed := 3.2                      # how fast it swims (m/s)
+@export var swim_pose_blend := 6.0                 # how quickly it rolls into and out of the swimming pose
+var swimming := false                              # true while floating in deep water (set by water.gd)
+var swim_shore := Vector3.ZERO                     # where it is heading to get out (set by water.gd)
+var swim_shore_valid := false
+var water_terrain: Node = null                     # lets it stop at the edge of deep water instead of walking in (set by water.gd)
+var _g_swim := 0.0                                 # 0..1 how far into the swimming pose
+var _swim_t := 0.0
+var _swim_dodge := 0.0
+@export_group("")
+
 @export var flash_duration := 0.15
 var flash_timer := 0.0
 var is_flashing := false
@@ -235,6 +248,8 @@ var _head_pitch := 0.0
 var _head_roll := 0.0
 var _g_posed := false
 var _far_anim_ms := 0
+var _mid_acc := 0.0
+var _mid_tick := 0
 var _head_pitch_idle := 0.0
 var _toe_l := 0.0
 var _toe_r := 0.0
@@ -344,47 +359,58 @@ func _physics_process(delta: float) -> void:
 		elif state == State.IDLE or state == State.ALERT:
 			state = State.CHASING
 
-	match state:
-		State.IDLE:
-			velocity.x = move_toward(velocity.x, 0.0, move_accel * 2.0 * delta)
-			velocity.z = move_toward(velocity.z, 0.0, move_accel * 2.0 * delta)
-		State.ALERT:
-			_move_toward(last_known_position, sprint_speed if global_position.distance_to(last_known_position) > 6.0 else -1.0)
-			if global_position.distance_to(last_known_position) < 0.5:
-				state = State.IDLE
-		State.CHASING:
-			if can_see_player:
-				lost_sight_timer = lose_sight_grace
-				_hunt_timer = hunt_time
-				last_known_position = player.global_position
-				if _flat_distance_to_player() <= attack_range and attack_cooldown_timer <= 0.0 and player.get("is_dead") != true:
-					_start_attack()
-				else:
-					# He sprints the whole way in, with no slowing down as he gets close.
-					_sprinting = _flat_distance_to_player() > sprint_min_distance
-					_move_toward(player.global_position, sprint_speed if _sprinting else move_speed)
-			else:
-				# You got away or he lost sight of you: he keeps coming at where you are for a while, then at where he last saw you.
-				lost_sight_timer -= delta
-				if _hunt_timer > 0.0:
-					_hunt_timer -= delta
+	if swimming and state != State.ATTACKING:
+		# In deep water: if you are in the water too (and it is hunting you) it swims straight after you; otherwise it swims for the
+		# nearest shore.
+		var hunting := state == State.CHASING or state == State.ALERT or _hunt_timer > 0.0
+		if hunting and _player_in_water():
+			_move_toward(player.global_position, swim_speed * 1.1)
+		elif swim_shore_valid:
+			_move_toward(swim_shore, swim_speed)
+		else:
+			_move_toward(player.global_position, swim_speed)
+	else:
+		match state:
+			State.IDLE:
+				velocity.x = move_toward(velocity.x, 0.0, move_accel * 2.0 * delta)
+				velocity.z = move_toward(velocity.z, 0.0, move_accel * 2.0 * delta)
+			State.ALERT:
+				_move_toward(last_known_position, sprint_speed if global_position.distance_to(last_known_position) > 6.0 else -1.0)
+				if global_position.distance_to(last_known_position) < 0.5:
+					state = State.IDLE
+			State.CHASING:
+				if can_see_player:
+					lost_sight_timer = lose_sight_grace
+					_hunt_timer = hunt_time
 					last_known_position = player.global_position
-					_sprinting = _flat_distance_to_player() > sprint_min_distance
-					_move_toward(player.global_position, sprint_speed if _sprinting else move_speed)
-				elif lost_sight_timer > 0.0:
-					_move_toward(last_known_position, sprint_speed)
+					if _flat_distance_to_player() <= attack_range and attack_cooldown_timer <= 0.0 and player.get("is_dead") != true:
+						_start_attack()
+					else:
+						# He sprints the whole way in, with no slowing down as he gets close.
+						_sprinting = _flat_distance_to_player() > sprint_min_distance
+						_move_toward(player.global_position, sprint_speed if _sprinting else move_speed)
 				else:
-					state = State.ALERT
-		State.ATTACKING:
-			_process_attack(delta)
-		State.LOOKING:
-			# Stand still, turn toward the shot and watch. Seeing you (in _check_detection) flips this to CHASING.
-			velocity.x = move_toward(velocity.x, 0.0, move_accel * 2.0 * delta)
-			velocity.z = move_toward(velocity.z, 0.0, move_accel * 2.0 * delta)
-			_face_position(look_target, hit_look_turn_speed, delta)
-			look_timer -= delta
-			if look_timer <= 0.0:
-				state = State.IDLE
+					# You got away or he lost sight of you: he keeps coming at where you are for a while, then at where he last saw you.
+					lost_sight_timer -= delta
+					if _hunt_timer > 0.0:
+						_hunt_timer -= delta
+						last_known_position = player.global_position
+						_sprinting = _flat_distance_to_player() > sprint_min_distance
+						_move_toward(player.global_position, sprint_speed if _sprinting else move_speed)
+					elif lost_sight_timer > 0.0:
+						_move_toward(last_known_position, sprint_speed)
+					else:
+						state = State.ALERT
+			State.ATTACKING:
+				_process_attack(delta)
+			State.LOOKING:
+				# Stand still, turn toward the shot and watch. Seeing you (in _check_detection) flips this to CHASING.
+				velocity.x = move_toward(velocity.x, 0.0, move_accel * 2.0 * delta)
+				velocity.z = move_toward(velocity.z, 0.0, move_accel * 2.0 * delta)
+				_face_position(look_target, hit_look_turn_speed, delta)
+				look_timer -= delta
+				if look_timer <= 0.0:
+					state = State.IDLE
 
 	if is_flashing:
 		flash_timer -= delta
@@ -393,8 +419,18 @@ func _physics_process(delta: float) -> void:
 			_apply_base_materials()
 
 	# PERFORMANCE: the squash-and-stretch animation is skipped for enemies too far away to notice it.
-	if anim_distance <= 0.0 or global_position.distance_squared_to(player.global_position) < anim_distance * anim_distance:
-		_apply_wobble(delta)
+	var d2 := global_position.distance_squared_to(player.global_position)
+	if anim_distance <= 0.0 or d2 < anim_distance * anim_distance:
+		# PERFORMANCE: between 25 m and anim_distance the animation runs every other frame, with the time of both frames added up.
+		_mid_acc += delta
+		if d2 > 625.0 and state != State.ATTACKING:
+			_mid_tick += 1
+			if _mid_tick & 1 == 1:
+				_far_anim_ms = Time.get_ticks_msec()
+				move_and_slide()
+				return
+		_apply_wobble(_mid_acc)
+		_mid_acc = 0.0
 		_far_anim_ms = Time.get_ticks_msec()
 	elif _model_pivot != null:
 		# Far away: the goblin still idles, just at a lower rate (about 8 times a second), by the real time that has passed.
@@ -506,6 +542,11 @@ func _move_toward(target: Vector3, speed: float = -1.0) -> void:
 		speed *= 1.0 + goblin_step_surge * (0.5 + 0.5 * kk) * cos(4.0 * PI * (_g_gait - _g_stance)) * _g_move
 		accel = maxf(move_accel, 28.0)
 	var dir = (target - global_position).normalized()
+	if not swimming and water_terrain != null and speed > 0.0 and not _player_in_water():
+		# Walking, it won't wade into deep water (it would only have to swim out again): it stops at the edge.
+		var ahead := global_position + Vector3(dir.x, 0.0, dir.z).normalized() * 2.2
+		if float(water_terrain.call("water_depth_at", ahead.x, ahead.z)) > 1.1:
+			speed = 0.0
 	# Ramp up to speed instead of snapping to it, so it feels like it has weight.
 	var cur := Vector2(velocity.x, velocity.z).move_toward(Vector2(dir.x, dir.z) * speed, accel * get_physics_process_delta_time())
 	velocity.x = cur.x
@@ -514,6 +555,17 @@ func _move_toward(target: Vector3, speed: float = -1.0) -> void:
 	if flat_dir.length() > 0.1:
 		var target_basis = Basis.looking_at(flat_dir, Vector3.UP)
 		global_transform.basis = global_transform.basis.slerp(target_basis, 10.0 * get_physics_process_delta_time())
+
+## True while you are in the water (swimming, or standing in water that is deeper than a puddle).
+func _player_in_water() -> bool:
+	if player == null:
+		return false
+	if player.get("in_water") == true:
+		return true
+	if water_terrain != null:
+		return float(water_terrain.call("water_depth_at", player.global_position.x, player.global_position.z)) > 0.6
+	return false
+
 
 func _face_position(target: Vector3, rate: float, delta: float) -> void:
 	var flat_dir = Vector3(target.x - global_position.x, 0, target.z - global_position.z)
@@ -1304,7 +1356,7 @@ func _goblin_pose(th_l: float, th_r: float, knee_l: float, knee_r: float, arm_lx
 	# Legs hang from the hips and arms from the chest, so they carry the body's twist and lean with them.
 	var q_th := [_q_pel * Quaternion(rx, th_l), _q_pel * Quaternion(rx, th_r)]
 	var q_sh := [Quaternion(rx, knee_l), Quaternion(rx, knee_r)]
-	var feet_flat: bool = not goblin_feet_in_line
+	var feet_flat: bool = not goblin_feet_in_line and _g_swim < 0.4
 	if _rd_on and _rd_d.size() == 8:
 		# Dead: the legs follow the simulation (each thigh and shin is aimed at where gravity has swung it).
 		for i in 2:
@@ -1620,7 +1672,9 @@ func _goblin_animate(delta: float) -> void:
 
 	# ---- flexibility: the body moves as one soft chain instead of a stiff block ----
 	var ph := TAU * _g_gait
-	var runk := k * m
+	_g_swim = lerpf(_g_swim, 1.0 if (swimming and not _g_dead) else 0.0, 1.0 - exp(-swim_pose_blend * delta))
+	var swm := _g_swim
+	var runk := k * m * (1.0 - swm)
 	# Hips turn and tilt with each stride; the shoulders twist the other way and the torso leans into it.
 	var p_yaw := cos(ph) * deg_to_rad(20.0) * runk + sin(_g_idle * 0.5) * deg_to_rad(3.0) * (1.0 - m)
 	var p_roll := sin(ph * 2.0) * deg_to_rad(10.0) * runk + sin(_g_idle * 0.7) * deg_to_rad(2.0) * (1.0 - m)
@@ -1635,8 +1689,8 @@ func _goblin_animate(delta: float) -> void:
 	# gives, and the held arms and the hips shake with it, then it recovers before the next step.
 	var imp_l := exp(-_g_gait * 11.0)
 	var imp_r := exp(-fposmod(_g_gait + 0.5, 1.0) * 11.0)
-	var imp := _gsm(18, (imp_l + imp_r) * m * (0.35 + 0.65 * k), 30.0, delta)
-	var imp_side := _gsm(19, (imp_l - imp_r) * m * k, 30.0, delta)
+	var imp := _gsm(18, (imp_l + imp_r) * m * (0.35 + 0.65 * k) * (1.0 - swm), 30.0, delta)
+	var imp_side := _gsm(19, (imp_l - imp_r) * m * k * (1.0 - swm), 30.0, delta)
 	t_pitch -= imp * deg_to_rad(7.0 + 3.0 * sp)
 	t_roll += imp_side * deg_to_rad(6.0) * sp                    # lurches onto each stomp
 	p_roll += imp_side * deg_to_rad(6.0)
@@ -1662,6 +1716,22 @@ func _goblin_animate(delta: float) -> void:
 	th[1] -= maxf(-shift, 0.0) * deg_to_rad(5.0) * (1.0 - m)
 	t_pitch += sin(_g_idle * 1.6) * deg_to_rad(1.6) * (1.0 - m)
 
+	# ---- swimming: face down in the water doing a front crawl, with the legs fluttering behind ----
+	if swm > 0.001:
+		_swim_t = fposmod(_swim_t + delta * (0.7 + 0.12 * hs), 1.0)       # one full stroke of each arm per cycle
+		var sph := TAU * _swim_t
+		var sroll := sin(sph) * deg_to_rad(26.0)                          # the body rolls with each stroke
+		t_pitch = lerpf(t_pitch, -deg_to_rad(8.0) + sin(sph * 2.0) * deg_to_rad(3.0), swm)
+		p_pitch = lerpf(p_pitch, -deg_to_rad(74.0), swm)                  # the whole body lies out flat, legs trailing
+		t_roll = lerpf(t_roll, sroll, swm)
+		p_roll = lerpf(p_roll, -sroll * 0.6, swm)
+		t_yaw = lerpf(t_yaw, -sin(sph) * deg_to_rad(8.0), swm)
+		p_yaw = lerpf(p_yaw, 0.0, swm)
+		for i in 2:
+			var fl := sin(TAU * _swim_t * 3.0 + PI * float(i))
+			th[i] = lerpf(th[i], fl * deg_to_rad(24.0) - deg_to_rad(4.0), swm)
+			knee[i] = lerpf(knee[i], deg_to_rad(22.0) + deg_to_rad(20.0) * sin(TAU * _swim_t * 3.0 + PI * float(i) + 1.2), swm)
+			toe[i] = lerpf(toe[i], 0.0, swm)
 	var rate_t := 11.0
 	var rate_a := 16.0
 	t_yaw = _gsm(0, t_yaw, rate_t, delta)
@@ -1725,6 +1795,27 @@ func _goblin_animate(delta: float) -> void:
 			var bend := smoothstep(0.1, 0.95, tt)
 			_run_d[i] = back_d.lerp(fwd_d, tt).normalized()
 			_run_f[i] = back_f.lerp(fwd_f, bend).normalized()
+	if swm > 0.001:
+		# Crawl strokes. Directions are in the chest's own frame (y = toward the head, which is forward while swimming; z = down into
+		# the water, -z = up into the air): reach, catch, pull down and back, exit at the hip, then swing out and over.
+		_run_w = lerpf(_run_w, 1.0, swm)
+		var ks_d := [Vector3(0.25, 0.96, 0.10), Vector3(0.25, 0.80, 0.55), Vector3(0.25, -0.10, 0.95), Vector3(0.30, -0.90, 0.30), Vector3(0.90, -0.10, -0.30), Vector3(0.55, 0.60, -0.40)]
+		var ks_f := [Vector3(0.20, 0.97, 0.05), Vector3(0.10, 0.60, 0.80), Vector3(0.10, -0.50, 0.85), Vector3(0.10, -0.95, 0.20), Vector3(0.50, -0.40, -0.75), Vector3(0.40, 0.70, -0.40)]
+		var ks_t := [0.0, 0.12, 0.40, 0.55, 0.75, 0.90, 1.0]
+		for i in 2:
+			var su := fposmod(_swim_t + 0.5 * float(i), 1.0)
+			var seg := 0
+			while seg < 5 and su >= ks_t[seg + 1]:
+				seg += 1
+			var sf := smoothstep(0.0, 1.0, (su - ks_t[seg]) / maxf(ks_t[seg + 1] - ks_t[seg], 0.001))
+			var d0: Vector3 = ks_d[seg]
+			var d1: Vector3 = ks_d[(seg + 1) % 6]
+			var f0: Vector3 = ks_f[seg]
+			var f1: Vector3 = ks_f[(seg + 1) % 6]
+			_run_d[i] = (_run_d[i] as Vector3).lerp(d0.lerp(d1, sf).normalized(), swm).normalized()
+			_run_f[i] = (_run_f[i] as Vector3).lerp(f0.lerp(f1, sf).normalized(), swm).normalized()
+		_head_pitch += swm * deg_to_rad(30.0)
+		_head_roll -= swm * sin(TAU * _swim_t) * deg_to_rad(10.0)
 	_goblin_spine(t_pitch, t_yaw, t_roll, p_pitch, p_yaw, p_roll)
 	_goblin_pose(th[0], th[1], knee[0], knee[1], ax_s[0], ax_s[1], ad_s[0], ad_s[1], ae_s[0], ae_s[1], _g_head + cos(ph) * deg_to_rad(9.0) * runk * (0.0 if state == State.ATTACKING else 1.0))
 
@@ -1733,7 +1824,7 @@ func _goblin_animate(delta: float) -> void:
 	var h_need := 0.0
 	for i in 2:
 		h_need = maxf(h_need, 0.051 + 0.237 * cos(th[i]) + 0.249 * cos(th[i] + knee[i]))
-	var drop := (h_need - 0.537) * _model_scale
+	var drop := (h_need - 0.537) * _model_scale * (1.0 - swm)
 	var rise_run := 0.0
 	if m > 0.05:
 		rise_run = 0.5 * (1.0 - cos(4.0 * PI * (_g_gait - stance * 0.5))) * (0.035 + 0.11 * k) * m
@@ -1742,7 +1833,7 @@ func _goblin_animate(delta: float) -> void:
 	_model_pivot.rotation = Vector3((lean_x + lean_extra) * goblin_lean_strength + _g_hit * 0.25, twist * 0.3, lean_z * goblin_lean_strength)
 	var sway := cos(ph) * (0.02 + 0.08 * k) * runk                  # weight rolls onto the planted foot
 	var idle_sway := sin(_g_idle * 0.8) * 0.012 * (1.0 - m)
-	_model_pivot.position = _feet_local + Vector3(sway + idle_sway, drop + rise_run - imp * (0.03 + 0.05 * k + 0.04 * sp), 0.0)
+	_model_pivot.position = _feet_local + Vector3(sway + idle_sway, drop + rise_run - imp * (0.03 + 0.05 * k + 0.04 * sp) + swm * 0.26 + swm * sin(TAU * _swim_t * 2.0) * 0.02, 0.0)
 
 
 ## Death: the goblin goes limp and falls over backwards (if it was shot from the front) or forwards, then fades like the old corpse did.

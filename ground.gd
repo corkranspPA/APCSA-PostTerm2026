@@ -54,10 +54,47 @@ extends Node3D
 @export var mountain_radius := 260.0                   # how wide a typical mountain is, from its middle to its foot (metres)
 @export var mountain_spacing := 700.0                  # size of the grid of mountain slots (metres): bigger = mountains further apart
 @export var spawn_flat_radius := 40.0                  # ground around the world origin stays flat, so you never start inside a mountain
+@export var ranges_enabled := true                     # long chains of CONNECTED mountains (on top of the single mountains above)
+@export var range_height := 120.0                      # how high the ridge line of a range stands (metres); the peaks along it vary a lot
+@export var range_wavelength := 3200.0                 # bigger = ranges further apart and longer
+@export_range(0.05, 0.6) var range_width := 0.2        # how wide each range is (about 560 m across at the default)
+@export_range(0.0, 1.0) var range_coverage := 0.5      # how much of the world has ranges (lower = a few long chains with open land between)
+@export var range_clear_radius := 450.0                # no range closer to the start than this
 
 # -------------------------
 # FLOATING OBJECTS - the ground rises up to meet them
 # -------------------------
+@export_group("Water")
+@export var water_enabled := true                      # oceans, lakes, ponds and rivers (the water surface itself is drawn by water.gd)
+@export var water_level := -3.0                        # height of every water surface (metres). Low ground below this fills with water
+@export var ocean_centres: Array[Vector3] = [Vector3(2600.0, 900.0, 1900.0), Vector3(-2400.0, -2800.0, 1600.0)]   # each ocean: x, z, radius (metres). Swimming across one takes many minutes
+@export var ocean_depth := 70.0
+@export var lakes_enabled := true
+@export_range(0.0, 1.0) var lake_chance := 0.4         # chance that each lake slot holds a lake
+@export var lake_spacing := 700.0
+@export var lake_min_radius := 50.0
+@export var lake_max_radius := 150.0
+@export var lake_depth := 16.0
+@export var ponds_enabled := true
+@export_range(0.0, 1.0) var pond_chance := 0.3
+@export var pond_spacing := 150.0
+@export var pond_min_radius := 6.0
+@export var pond_max_radius := 20.0
+@export var pond_depth := 5.0
+@export var rivers_enabled := true
+@export var river_wavelength := 2400.0                 # bigger = rivers further apart
+@export var river_width := 0.03                        # roughly 12 m each side at the default (in noise units)
+@export var river_depth := 7.0
+@export_range(0.0, 1.0) var river_coverage := 0.55     # how much of the world can have rivers (lower = fewer, longer gaps)
+@export var water_max_land_height := 14.0              # lakes, ponds and rivers fade out on ground higher than this (so none on mountains)
+@export var sand_color := Color(0.80, 0.72, 0.50)      # beaches and lake shores
+@export_range(0.0, 1.0) var sand_amount := 0.9
+
+@export_group("Snow build-up")
+@export var snow_line_high := 70.0                     # with a little snow on the ground, snow only settles above this height (the big mountains)
+@export var snow_line_low := -14.0                      # with deep snow on the ground the line drops to here, so hills and patches of the plains get covered too
+@export_range(0.0, 1.0) var snow_slope_limit := 0.5    # snow doesn't stay on slopes steeper than this (1 = only flat ground)
+
 @export_group("Floating objects")
 @export var attach_floating_objects := true            # objects with BOTH a mesh and a collision shape in the same spot get ground built up to their bottom
 @export var attach_max_size := 150.0                   # ignore things wider than this (a huge floor plane, a sky dome...)
@@ -132,12 +169,21 @@ var _n_plains: FastNoiseLite
 var _n_mask: FastNoiseLite
 var _n_ridge: FastNoiseLite
 var _n_patch: FastNoiseLite
+var _n_water: FastNoiseLite
+var _n_warp: FastNoiseLite
+var _n_zone: FastNoiseLite
+var _n_coast: FastNoiseLite
+var _n_range: FastNoiseLite
+var _n_rzone: FastNoiseLite
+var _n_rpeak: FastNoiseLite
 var _mtn_cells := {}                                   # Vector2i -> PackedFloat32Array [x, z, radius, height, kind, cos angle, sin angle, steps] for each mountain slot (empty = none)
 var _anchors := PackedFloat32Array()                    # NEW: raised ground under floating objects, 6 numbers each: centre x, z, half size x, z, bottom y, blend
 var _mtn_mutex := Mutex.new()                          # the mountain memory is used from several threads, so it is locked
 var _idx_mutex := Mutex.new()
 var _material: StandardMaterial3D
 var _tint_k := 1.0
+var _snow_mat: ShaderMaterial
+var _snow_cover := 0.0
 
 var _chunks := {}                                      # Vector2i -> { "node", "data", "mesh", "body" }
 var _vis_time := {}                                    # Vector2i -> last time (seconds) this chunk was needed for drawing
@@ -201,7 +247,8 @@ func _process(delta: float) -> void:
 	_timer -= delta
 	if _timer <= 0.0:
 		_timer = update_interval
-		_update_chunks()
+		if _chunk_update_needed():
+			_update_chunks()
 	_collect_jobs(installs_per_frame)
 	_dispatch_jobs()
 	_build_meshes(meshes_per_frame)
@@ -230,6 +277,13 @@ func _setup_noise() -> void:
 	_n_mask = _make_noise(4, 300.0, 2)                  # wobbles the outline of each mountain
 	_n_ridge = _make_noise(5, 80.0, 3)                  # lumps on the mountain surface
 	_n_patch = _make_noise(6, 22.0, 2)
+	_n_water = _make_noise(7, river_wavelength, 2)
+	_n_warp = _make_noise(8, 450.0, 2)
+	_n_zone = _make_noise(9, 3500.0, 1)
+	_n_coast = _make_noise(10, 1500.0, 3)
+	_n_range = _make_noise(11, range_wavelength, 2)
+	_n_rzone = _make_noise(12, range_wavelength * 1.6, 1)
+	_n_rpeak = _make_noise(13, 240.0, 3)
 	_mtn_cells.clear()
 
 
@@ -276,8 +330,128 @@ func _natural_height(x: float, z: float) -> float:
 							prof = smoothstep(0.0, 0.4, f) * sheer * back
 							lump = 0.96 + 0.08 * ridge
 					h += m[3] * prof * lump
+	if ranges_enabled:
+		h += _range_height(x, z)
 	var flat_w := smoothstep(spawn_flat_radius, spawn_flat_radius * 2.0, sqrt(x * x + z * z))
-	return h * flat_w
+	return _carve_water(x, z, h * flat_w)
+
+
+# -------------------------
+# WATER: oceans, lakes, ponds and rivers are hollows cut into the ground below water_level
+# -------------------------
+func _ihash(a: int, b: int, c: int) -> int:
+	var v := a * 374761393 + b * 668265263 + c * 1274126177
+	v = (v ^ (v >> 13)) * 1103515245
+	v = v ^ (v >> 16)
+	return v & 0x7FFFFFFF
+
+
+func _hfrac(a: int, b: int, c: int) -> float:
+	return float(_ihash(a, b, c) & 0xFFFFF) / 1048575.0
+
+
+## Cuts one round (or river-shaped) hollow into the height h. d = distance from the middle, reff = where the water edge is,
+## depth = how deep the middle is, bank = how far past the edge the ground slopes up to its normal height, shelf = how much
+## of the inside slopes gently, gate = 0..1 strength (fades the hollow out, e.g. on mountains).
+func _basin(h: float, d: float, reff: float, depth: float, bank: float, shelf: float, gate: float) -> float:
+	var target := water_level
+	var mask := 1.0
+	if d < reff:
+		target = water_level - depth * (1.0 - smoothstep(reff * (1.0 - shelf), reff, d))
+	else:
+		mask = 1.0 - smoothstep(0.0, bank, d - reff)
+	mask *= gate
+	if mask <= 0.0:
+		return h
+	return minf(h, lerpf(h, target, mask))
+
+
+func _carve_water(x: float, z: float, h: float) -> float:
+	if not water_enabled:
+		return h
+	var sw := smoothstep(spawn_flat_radius * 2.5, spawn_flat_radius * 4.0, sqrt(x * x + z * z))    # the start area stays dry
+	if sw <= 0.0:
+		return h
+	var out := h
+	for oc in ocean_centres:
+		var dx := x - oc.x
+		var dz := z - oc.y
+		var d2 := dx * dx + dz * dz
+		var reach := oc.z * 1.4 + 150.0
+		if d2 > reach * reach:
+			continue
+		var reff := oc.z * (1.0 + 0.2 * _n_coast.get_noise_2d(x, z))
+		out = _basin(out, sqrt(d2), reff, ocean_depth, clampf(reff * 0.08, 20.0, 120.0), 0.4, 1.0)
+	if lakes_enabled:
+		var cx := floori(x / lake_spacing)
+		var cz := floori(z / lake_spacing)
+		if _hfrac(_seed + 101, cx, cz) < lake_chance:
+			var rr := lerpf(lake_min_radius, lake_max_radius, _hfrac(_seed + 102, cx, cz))
+			var margin := minf(lake_max_radius * 1.7 + 30.0, lake_spacing * 0.5 - 1.0)
+			var lx := float(cx) * lake_spacing + margin + (lake_spacing - 2.0 * margin) * _hfrac(_seed + 103, cx, cz)
+			var lz := float(cz) * lake_spacing + margin + (lake_spacing - 2.0 * margin) * _hfrac(_seed + 104, cx, cz)
+			var dx := x - lx
+			var dz := z - lz
+			if dx * dx + dz * dz < rr * rr * 2.9:
+				var reff := rr * (1.0 + 0.3 * _n_mask.get_noise_2d(x, z))
+				var gate := 1.0 - smoothstep(water_max_land_height, water_max_land_height + 25.0, h)
+				out = _basin(out, sqrt(dx * dx + dz * dz), reff, lake_depth, clampf(reff * 0.25, 10.0, 60.0), 0.5, gate)
+	if ponds_enabled:
+		var px := floori(x / pond_spacing)
+		var pz := floori(z / pond_spacing)
+		if _hfrac(_seed + 201, px, pz) < pond_chance:
+			var rr := lerpf(pond_min_radius, pond_max_radius, _hfrac(_seed + 202, px, pz))
+			var margin := minf(pond_max_radius * 1.9 + 8.0, pond_spacing * 0.5 - 1.0)
+			var qx := float(px) * pond_spacing + margin + (pond_spacing - 2.0 * margin) * _hfrac(_seed + 203, px, pz)
+			var qz := float(pz) * pond_spacing + margin + (pond_spacing - 2.0 * margin) * _hfrac(_seed + 204, px, pz)
+			var dx := x - qx
+			var dz := z - qz
+			if dx * dx + dz * dz < rr * rr * 2.9:
+				var reff := rr * (1.0 + 0.3 * _n_patch.get_noise_2d(x, z))
+				var gate := 1.0 - smoothstep(water_max_land_height, water_max_land_height + 15.0, h)
+				out = _basin(out, sqrt(dx * dx + dz * dz), reff, pond_depth, clampf(reff * 0.25, 5.0, 14.0), 0.6, gate)
+	if rivers_enabled:
+		var wx := x + 140.0 * _n_warp.get_noise_2d(x, z)
+		var wz := z + 140.0 * _n_warp.get_noise_2d(x + 777.0, z - 333.0)
+		var rn := absf(_n_water.get_noise_2d(wx, wz))
+		if rn < river_width * 2.5:
+			var zone := smoothstep(0.55 - river_coverage * 1.1, 0.8 - river_coverage * 1.1, _n_zone.get_noise_2d(x, z))
+			var gate := zone * (1.0 - smoothstep(water_max_land_height, water_max_land_height + 15.0, h))
+			out = _basin(out, rn, river_width, river_depth, river_width * 1.4, 0.7, gate)
+	return lerpf(h, out, sw)
+
+
+## How deep the water is at a spot (0 = dry land).
+func water_depth_at(x: float, z: float) -> float:
+	if not water_enabled:
+		return 0.0
+	return maxf(water_level - height_at(x, z), 0.0)
+
+
+func is_water_at(x: float, z: float) -> bool:
+	return water_enabled and height_at(x, z) < water_level - 0.05
+
+
+## A mountain RANGE: a long winding ridge (the line where a slow noise crosses zero), highest along its spine, with peaks and
+## saddles along it, joining the separate mountains up into chains. Only exists where a second slow noise says "mountainous".
+func _range_height(x: float, z: float) -> float:
+	var wx := x + 260.0 * _n_warp.get_noise_2d(x * 0.6, z * 0.6)
+	var wz := z + 260.0 * _n_warp.get_noise_2d(x * 0.6 + 555.0, z * 0.6 - 222.0)
+	var rn := absf(_n_range.get_noise_2d(wx, wz))
+	if rn >= range_width:
+		return 0.0
+	var dist0 := sqrt(x * x + z * z)
+	var far_w := smoothstep(range_clear_radius, range_clear_radius * 1.8, dist0)
+	if far_w <= 0.0:
+		return 0.0
+	var zone := smoothstep(0.45 - range_coverage * 0.9, 0.7 - range_coverage * 0.9, _n_rzone.get_noise_2d(x, z))
+	if zone <= 0.0:
+		return 0.0
+	var t := 1.0 - rn / range_width                              # 1 on the spine, 0 at the foot
+	var prof := pow(t, 1.35)
+	var peaks := 0.45 + 0.75 * (1.0 - absf(_n_rpeak.get_noise_2d(x, z)))   # sharp peaks and saddles along the chain
+	var lump := 0.85 + 0.3 * (_n_ridge.get_noise_2d(x, z) * 0.5 + 0.5)
+	return range_height * prof * peaks * lump * zone * far_w
 
 
 ## The ground height at any world position. Use this to place things on the ground, even in chunks that aren't loaded.
@@ -552,6 +726,9 @@ func _mountain_at(cell: Vector2i) -> PackedFloat32Array:
 func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 	var patch := _n_patch.get_noise_2d(wx, wz) * 0.5 + 0.5
 	var col := grass_color_a.lerp(grass_color_b, patch)
+	if water_enabled and sand_amount > 0.0:
+		var sand_w := (1.0 - smoothstep(water_level + 0.3, water_level + 1.9, h)) * sand_amount
+		col = col.lerp(sand_color.darkened(0.25 * smoothstep(water_level + 0.2, water_level - 1.0, h)), sand_w)
 	var rock_w := 1.0 - smoothstep(rock_slope - 0.1, rock_slope + 0.1, ny)           # steep = rock
 	rock_w = maxf(rock_w, smoothstep(rock_height, rock_height + 8.0, h))             # high = rock
 	col = col.lerp(rock_color, rock_w)
@@ -689,7 +866,71 @@ func _get_indices(res: int, n: int) -> PackedInt32Array:
 	return indices
 
 
+const SNOW_SHADER := """
+shader_type spatial;
+render_mode blend_mix, depth_draw_never, cull_back;
+uniform float cover = 0.0;
+uniform float line_high = 70.0;
+uniform float line_low = 4.0;
+uniform float slope_limit = 0.5;
+uniform float water_y = -3.0;
+varying vec3 wp;
+varying vec3 wn;
+
+float hash21(vec2 p) {
+	p = fract(p * vec2(123.34, 456.21));
+	p += dot(p, p + 45.32);
+	return fract(p.x * p.y);
+}
+float vnoise(vec2 p) {
+	vec2 i = floor(p);
+	vec2 f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+void vertex() {
+	vec3 w = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	wp = w;
+	wn = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	VERTEX += NORMAL * (0.03 + 0.09 * cover);
+}
+
+void fragment() {
+	float n = vnoise(wp.xz * 0.045) * 0.6 + vnoise(wp.xz * 0.21) * 0.4;
+	float line = mix(line_high, line_low, smoothstep(0.0, 1.0, cover));
+	float alt = wp.y + (n - 0.5) * 24.0;
+	float a = smoothstep(line - 6.0, line + 8.0, alt);
+	a *= smoothstep(slope_limit - 0.1, slope_limit + 0.2, wn.y);
+	a *= smoothstep(0.0, 0.06, cover) * smoothstep(water_y + 0.3, water_y + 1.0, wp.y);
+	float grain = hash21(floor(wp.xz * 6.0));
+	ALBEDO = vec3(0.92, 0.94, 0.99) * (0.96 + 0.04 * grain);
+	ROUGHNESS = 0.78;
+	SPECULAR = 0.35;
+	ALPHA = clamp(a * 0.97, 0.0, 1.0);
+}
+"""
+
+
+## Called by the weather script: 0 = no snow on the ground, 1 = deep snow. The snow layer is a second pass over the ground that
+## is only switched on while there is snow, so it costs nothing in fine weather.
+func set_snow_cover(v: float) -> void:
+	_snow_cover = clampf(v, 0.0, 1.0)
+	if _snow_mat == null or _material == null:
+		return
+	_snow_mat.set_shader_parameter("cover", _snow_cover)
+	_snow_mat.set_shader_parameter("line_high", snow_line_high)
+	_snow_mat.set_shader_parameter("line_low", snow_line_low)
+	_snow_mat.set_shader_parameter("slope_limit", snow_slope_limit)
+	_snow_mat.set_shader_parameter("water_y", water_level if water_enabled else -1e5)
+	_material.next_pass = _snow_mat if _snow_cover > 0.004 else null
+
+
 func _make_material() -> StandardMaterial3D:
+	var sh := Shader.new()
+	sh.code = SNOW_SHADER
+	_snow_mat = ShaderMaterial.new()
+	_snow_mat.shader = sh
 	var m := StandardMaterial3D.new()
 	m.vertex_color_use_as_albedo = true
 	m.vertex_color_is_srgb = true
@@ -853,6 +1094,35 @@ func _sort_far_first(arr: Array[Vector2i], c: Vector2i) -> void:
 ## Works out which chunks need to be drawn (close to you, or inside the camera's view) and which need collision
 ## (around you and around anything in the "keep physics" groups), queues what is missing, and trims the rest.
 ## Chunks that leave the view are only HIDDEN at first, and their built ground is kept, so turning around is instant.
+# PERFORMANCE: the chunk check loops over hundreds of chunks. While you stand still (or barely move and turn) and nothing that
+# keeps ground alive has changed chunk, it only runs about once a second instead of four times a second.
+var _gu_pos := Vector3(1e9, 0.0, 0.0)
+var _gu_dir := Vector3.ZERO
+var _gu_time := -1e9
+var _gu_sig := 0
+
+
+func _chunk_update_needed() -> bool:
+	var now := Time.get_ticks_msec() / 1000.0
+	var fp := _focus_position()
+	var cam := get_viewport().get_camera_3d()
+	var dir := -cam.global_transform.basis.z if cam else Vector3.ZERO
+	var sig := 0
+	for group_name in keep_physics_around_groups:
+		for node in get_tree().get_nodes_in_group(group_name):
+			if node is Node3D:
+				var ec := _chunk_of((node as Node3D).global_position)
+				sig = sig * 31 + ec.x * 7919 + ec.y
+	var same := now - _gu_time < 1.0 and fp.distance_squared_to(_gu_pos) < 4.0 and dir.dot(_gu_dir) > 0.9997 and sig == _gu_sig
+	if same:
+		return false
+	_gu_time = now
+	_gu_pos = fp
+	_gu_dir = dir
+	_gu_sig = sig
+	return true
+
+
 func _update_chunks() -> void:
 	var c := _chunk_of(_focus_position())
 	_centre_chunk = c

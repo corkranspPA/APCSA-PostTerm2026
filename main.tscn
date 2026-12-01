@@ -17,6 +17,7 @@
 [ext_resource type="Script" uid="uid://cdbe5vb1mpobr" path="res://enemy_spawner.gd" id="16_2cqfq"]
 [ext_resource type="Script" uid="uid://cqtsb3x25uwr8" path="res://sakura_trees.gd" id="17_yaehf"]
 [ext_resource type="Script" uid="uid://tapxqp2j6n0g" path="res://performance.gd" id="18_074og"]
+[ext_resource type="Script" uid="uid://uy4r4djt2f2v" path="res://water.gd" id="19_82xsv"]
 [ext_resource type="Script" uid="uid://cc3lmy6dqh8qg" path="res://infinite_terrain.gd" id="19_cegan"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0xm2m"]
@@ -214,3 +215,6 @@ player = NodePath("../Player")
 
 [node name="weather" type="Node3D" parent="." unique_id=1961578505]
 script = ExtResource("1_yaehf")
+
+[node name="water" type="Node3D" parent="." unique_id=1962134055]
+script = ExtResource("19_82xsv")

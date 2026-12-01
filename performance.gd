@@ -28,11 +28,26 @@ extends Node
 @export var limit_fps := 0                  # 0 = no cap. e.g. 120 to stop the GPU running flat out
 @export var show_fps_label := false         # a small FPS counter in the corner (handy while testing)
 
+@export_group("Extra savers")
+@export var emergency_savers := true        # if it STILL lags at the lowest resolution, it also trims shadows and screen-space effects, and restores them when things recover
+@export var emergency_shadow_distance := 45.0   # shadow reach while in emergency mode
+@export var pause_when_unfocused := true    # drops to a low frame rate while the game window is in the background (saves battery and heat)
+@export var unfocused_fps := 15
+@export var disable_taa := true             # TAA costs GPU time and smears; FSR scaling already smooths edges
+@export var shadow_atlas_size := 2048       # point/spot-light shadow atlas (0 = leave as is). 4096 is the default and uses a lot of memory
+
 var _timer := 0.0
 var _scale := 1.0
 var _smooth_fps := 60.0
 var _label: Label
 var _can_scale := true
+var _bad_time := 0.0
+var _good_time := 0.0
+var _emergency := false
+var _saved_shadow := {}        # DirectionalLight3D -> original shadow distance
+var _saved_env := {}           # property name -> original value
+var _env: Environment
+var _normal_fps_cap := 0
 
 
 func _ready() -> void:
@@ -49,6 +64,11 @@ func _ready() -> void:
 		vp.mesh_lod_threshold = mesh_lod_threshold
 	if limit_fps > 0:
 		Engine.max_fps = limit_fps
+	_normal_fps_cap = Engine.max_fps
+	if disable_taa:
+		vp.use_taa = false
+	if shadow_atlas_size > 0:
+		vp.positional_shadow_atlas_size = shadow_atlas_size
 	if shadow_distance > 0.0:
 		_apply_shadow_distance.call_deferred()
 
@@ -72,6 +92,48 @@ func _apply_shadow_distance() -> void:
 			l.directional_shadow_max_distance = minf(l.directional_shadow_max_distance, shadow_distance)
 
 
+func _notification(what: int) -> void:
+	if not pause_when_unfocused:
+		return
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		Engine.max_fps = unfocused_fps
+	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		Engine.max_fps = _normal_fps_cap
+
+
+## Emergency mode: only used when the resolution is already at its lowest and the game still can't keep up.
+func _set_emergency(on: bool) -> void:
+	if on == _emergency:
+		return
+	_emergency = on
+	if on:
+		if _env == null and get_tree().current_scene != null:
+			var we := get_tree().current_scene.find_children("*", "WorldEnvironment", true, false)
+			if not we.is_empty():
+				_env = (we[0] as WorldEnvironment).environment
+		var root := get_tree().current_scene
+		if root != null:
+			for n in root.find_children("*", "DirectionalLight3D", true, false):
+				var l := n as DirectionalLight3D
+				if l.shadow_enabled:
+					_saved_shadow[l] = l.directional_shadow_max_distance
+					l.directional_shadow_max_distance = minf(l.directional_shadow_max_distance, emergency_shadow_distance)
+		if _env != null:
+			for p in ["ssao_enabled", "ssil_enabled", "ssr_enabled", "sdfgi_enabled"]:
+				if p in _env and _env.get(p):
+					_saved_env[p] = true
+					_env.set(p, false)
+	else:
+		for l in _saved_shadow:
+			if is_instance_valid(l):
+				(l as DirectionalLight3D).directional_shadow_max_distance = _saved_shadow[l]
+		_saved_shadow.clear()
+		if _env != null:
+			for p in _saved_env:
+				_env.set(p, true)
+		_saved_env.clear()
+
+
 func _process(delta: float) -> void:
 	var fps := 1.0 / maxf(delta, 0.0001)
 	_smooth_fps = lerpf(_smooth_fps, fps, 0.05)
@@ -86,6 +148,20 @@ func _process(delta: float) -> void:
 	_timer = adjust_interval
 
 	var vp := get_viewport()
+	if emergency_savers:
+		var step := adjust_interval
+		if _smooth_fps < target_fps * 0.85 and _scale <= min_scale + 0.001:
+			_bad_time += step
+			_good_time = 0.0
+		elif _smooth_fps > target_fps * 1.15:
+			_good_time += step
+			_bad_time = 0.0
+		else:
+			_bad_time = 0.0
+		if not _emergency and _bad_time >= 3.0:
+			_set_emergency(true)
+		elif _emergency and _good_time >= 6.0:
+			_set_emergency(false)
 	var new_scale := _scale
 	if _smooth_fps < target_fps * 0.92:
 		new_scale = maxf(_scale - step_down, min_scale)

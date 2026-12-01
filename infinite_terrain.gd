@@ -64,6 +64,8 @@ var _results := {}                                     # key -> finished tile da
 var _mutex := Mutex.new()
 var _queue: Array[Vector3i] = []
 var _timer := 0.0
+var _fu_pos := Vector3(1e9, 0.0, 0.0)
+var _fu_time := -1e9
 var _material: Material
 
 var _forest_on := false
@@ -75,6 +77,7 @@ var _f_min := 0.05
 var _f_max := 0.55
 var _f_line := 45.0
 var _f_maxh := 90.0
+var _ft_water_y := -1e9
 var _f_slope := 38.0
 var _f_clear := 40.0
 
@@ -156,7 +159,13 @@ func _process(delta: float) -> void:
 	_timer -= delta
 	if _timer <= 0.0:
 		_timer = update_interval
-		_update(_focus())
+		# PERFORMANCE: the tile check is skipped while you hardly move (it still runs every 1.5 seconds so nothing is freed early).
+		var fpos := _focus()
+		var fnow := Time.get_ticks_msec() / 1000.0
+		if fnow - _fu_time >= 1.5 or fpos.distance_squared_to(_fu_pos) >= 64.0:
+			_fu_time = fnow
+			_fu_pos = fpos
+			_update(fpos)
 	_dispatch()
 	_collect()
 	if _ft_on:
@@ -341,7 +350,7 @@ func _generate(key: Vector3i) -> Dictionary:
 
 ## How covered with trees the ground is here (0..1), using the same grove noise, tree line and slope limit as the tree script.
 func _forest_weight(x: float, z: float, h: float, ny: float) -> float:
-	if x * x + z * z < _f_clear * _f_clear or h > _f_maxh:
+	if x * x + z * z < _f_clear * _f_clear or h > _f_maxh or h < _ft_water_y + 0.7:
 		return 0.0
 	if ny < cos(deg_to_rad(_f_slope)):
 		return 0.0
@@ -377,6 +386,8 @@ func _setup_forest() -> void:
 	_f_maxh = float(trees.get("max_tree_height"))
 	_f_slope = float(trees.get("max_slope_degrees"))
 	_f_clear = float(trees.get("clear_origin_radius"))
+	if terrain.get("water_enabled") == true:
+		_ft_water_y = float(terrain.get("water_level"))
 	# Same grass-texture tinting rule as the terrain's own colours.
 	_forest_col = Color.WHITE.lerp(forest_color, float(terrain.get("_tint_k")))
 	_forest_on = true
@@ -617,6 +628,8 @@ func _ft_generate(key: Vector3i, here: Vector2) -> PackedFloat32Array:
 				continue
 			var h: float = terrain.height_at(x, z)
 			if h > _f_maxh:
+				continue
+			if h < _ft_water_y + 0.7:
 				continue
 			if keep_r > dens * (1.0 - smoothstep(_f_line, _f_maxh, h)):
 				continue

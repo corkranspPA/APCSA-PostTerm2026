@@ -284,6 +284,7 @@ var _shadow_trail: CPUParticles3D = null
 @export var slam_bounce_velocity := 11.0     # hold jump on landing for a big bounce
 
 var is_slamming := false
+var in_water := false                      # set by water.gd while you are floating/swimming (crouch then dives instead of slamming)
 
 # -------------------------
 # SLIDE SYSTEM
@@ -381,6 +382,7 @@ var base_camera_rot_x := 0.0
 @export var sprint_fov_punch := 5.0        # NEW: the FOV overshoots a little as the sprint kicks in, then settles
 var _step_phase := 0.0                     # advances by PI per footstep
 var _bob_sprint_k := 0.0                   # 0..1 smoothed "is really sprinting"
+var _swim_phase := 0.0
 var _bob_roll := 0.0                       # radians, read by update_camera_tilt
 
 # -------------------------
@@ -649,6 +651,11 @@ func _physics_process(delta: float) -> void:
 	if is_dashing and is_rolling and roll_wall_bounce and is_on_wall():
 		_try_roll_wall_bounce()
 
+	# SWIMMING: in deep water you swim (water.gd drives the movement), you never run along the floor underneath.
+	if in_water:
+		_water_physics(delta)
+		return
+
 	if is_sliding:
 		is_crouching = true
 
@@ -697,11 +704,11 @@ func _physics_process(delta: float) -> void:
 		is_crouching = !is_crouching
 
 	# Crouch in mid-air = ground slam
-	if Input.is_action_just_pressed("crouch") and not is_on_floor() and not is_slamming and not is_dashing:
+	if Input.is_action_just_pressed("crouch") and not is_on_floor() and not is_slamming and not is_dashing and not in_water:
 		start_slam()
 
 	# "and not is_dashing" — a roll no longer gets frozen in place by wall cling.
-	if is_on_wall() and not is_on_floor() and not is_wall_clinging and not is_sliding and not is_slamming and not is_dashing and velocity.y < 0.0:
+	if is_on_wall() and not is_on_floor() and not is_wall_clinging and not is_sliding and not is_slamming and not is_dashing and not in_water and velocity.y < 0.0:
 		var cling_n := _find_cling_wall()
 		if cling_n != Vector3.ZERO:
 			is_wall_clinging = true
@@ -1013,6 +1020,36 @@ func _physics_process(delta: float) -> void:
 	update_fov(delta)
 	update_camera_tilt(delta)
 	apply_headbob(delta)
+
+
+## While swimming: no running, sliding, sprinting or stepping bob. water.gd sets the velocity (floating, swimming, diving);
+## this only applies it, keeps the body upright, and lets the stamina come back.
+func _water_physics(delta: float) -> void:
+	is_sprinting = false
+	is_crouching = false
+	is_sliding = false
+	is_wall_clinging = false
+	is_slamming = false
+	sprint_ramp = 0.0
+	handle_crouch(delta)
+	stamina = minf(stamina + stamina_regen_rate * delta, max_stamina)
+	was_on_floor = false
+	move_and_slide()
+	if global_position.y < kill_height:
+		die(void_respawn_delay)
+	# Swimming view: a slow rocking on the water, and a roll and dip with each stroke while you move.
+	var sv := Vector2(velocity.x, velocity.z).length() + absf(velocity.y) * 0.5
+	var sk := clampf(sv / 3.0, 0.0, 1.0)
+	_swim_phase = fposmod(_swim_phase + delta * (0.3 + 0.6 * sk), 1.0)
+	var stroke := sin(TAU * _swim_phase)
+	var dip := sin(TAU * _swim_phase * 2.0)
+	_bob_roll = stroke * deg_to_rad(3.0) * sk
+	update_fov(delta)
+	update_camera_tilt(delta)
+	var swim_off := Vector3(stroke * 0.025 * sk, dip * (0.02 + 0.025 * sk) + sin(TAU * _swim_phase * 0.5) * 0.012, 0.0)
+	camera.position = camera.position.lerp(base_camera_pos + swim_off, 1.0 - exp(-10.0 * delta))
+	if not restore_camera_pitch:
+		camera.rotation.x = lerpf(camera.rotation.x, base_camera_rot_x - deg_to_rad(3.0) * sk * (0.5 + 0.5 * dip), 1.0 - exp(-8.0 * delta))
 
 
 # -------------------------
@@ -2675,7 +2712,7 @@ func apply_headbob(delta: float) -> void:
 		return  # no bobbing on top of the roll tilt / knockdown drop
 
 	var hs := Vector2(velocity.x, velocity.z).length()
-	var moving := is_on_floor() and hs > 0.5 and not is_sliding and not is_wall_clinging
+	var moving := is_on_floor() and not in_water and hs > 0.5 and not is_sliding and not is_wall_clinging
 
 	var want_sprint := 1.0 if (moving and is_sprinting and not is_crouching and hs > speed * 0.8) else 0.0
 	_bob_sprint_k = lerpf(_bob_sprint_k, want_sprint, 1.0 - exp(-7.0 * delta))

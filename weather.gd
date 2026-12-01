@@ -66,6 +66,9 @@ extends Node3D
 @export var puddles := true                         # rain leaves shiny puddles that dry out afterwards
 @export var puddle_distance := 55.0
 @export var rain_splashes := true
+@export var snow_buildup := true                    # snow settles on the ground while it snows, mostly on mountains first, and melts later
+@export var snow_buildup_seconds := 150.0           # about how long steady snowfall takes to settle fully
+@export var snow_melt_seconds := 420.0              # about how long it takes to melt away when it stops
 
 @export_group("Lightning and thunder")
 @export var lightning_enabled := true
@@ -138,6 +141,9 @@ var current_weather := "clear"
 var wind_speed := 0.0                               # metres per second right now (with gusts)
 var wind_direction := Vector3(1, 0, 0)              # the way the wind blows
 var rain_level := 0.0                               # 0..1 right now
+var snow_cover := 0.0                              # 0..1: how much snow has settled on the ground
+var _snow_sent := -1.0
+var _snow_timer := 0.0
 var wetness := 0.0                                  # 0..1: puddles and wet ground
 var soil_saturation := 0.0                          # 0..1: soaked soil (drives erosion)
 
@@ -145,6 +151,15 @@ var _cur := {"cloud": 0.1, "dark": 0.0, "rain": 0.0, "hail": 0.0, "snow": 0.0, "
 var _tgt := {}
 var _weather_timer := 0.0
 var _disc_guard_timer := 0.0
+var _disc_lights: Array = []
+var _disc_rescan := 0
+var _sway_tick := 0
+var _petal_tick := 0
+var _p_rain_dir := Vector3.ZERO
+var _p_hail_dir := Vector3.ZERO
+var _p_snow_dir := Vector3.ZERO
+var _p_rain_a := -1.0
+var _p_rain_l := -1.0
 var _resolve_timer := 0.0
 var _resolve_tries := 0
 var _own_sun: Sprite3D
@@ -178,6 +193,8 @@ var _rain_p: GPUParticles3D
 var _hail_p: GPUParticles3D
 var _snow_p: GPUParticles3D
 var _splash_p: GPUParticles3D
+var _drop_p: GPUParticles3D
+var _splash_centre := Vector2(1e9, 1e9)
 var _petal_p: GPUParticles3D
 var _rain_mat: StandardMaterial3D
 var _bolts: Array = []
@@ -218,6 +235,8 @@ var _hail_timer := 0.0
 var _pud_mat: ShaderMaterial
 var _pud_nodes := {}
 var _pud_timer := 0.0
+var _pud_start := {}
+var _pud_grow := {}
 
 # audio
 var _snd_rain: AudioStreamPlayer
@@ -487,6 +506,7 @@ func _process(delta: float) -> void:
 	wetness = clampf(wetness + (rain * delta / 50.0 + float(_cur["snow"]) * delta / 200.0 + float(_cur["hail"]) * delta / 90.0) - (delta / 360.0) * (1.0 - clampf(rain * 3.0, 0.0, 1.0)), 0.0, 1.0)
 	soil_saturation = clampf(soil_saturation + (rain * delta / 240.0) - delta / 700.0 * (1.0 - clampf(rain * 4.0, 0.0, 1.0)), 0.0, 1.0)
 
+	_update_snow_cover(delta)
 	_flash = maxf(_flash - delta * 2.2, 0.0)
 	_shake = maxf(_shake - delta * 1.6, 0.0)
 
@@ -518,6 +538,25 @@ func _process(delta: float) -> void:
 	_update_camera_shake()
 
 
+## Snow builds up while it snows and melts slowly afterwards (faster in rain and sunshine). The ground script draws the snow layer.
+func _update_snow_cover(delta: float) -> void:
+	var snow: float = _cur["snow"]
+	if snow_buildup:
+		if snow > 0.03:
+			snow_cover = minf(snow_cover + snow * delta / maxf(snow_buildup_seconds, 1.0), 1.0)
+		else:
+			var melt := 1.0 + float(_cur["rain"]) * 4.0 + (1.0 - float(_cur["cloud"])) * 0.8
+			snow_cover = maxf(snow_cover - delta * melt / maxf(snow_melt_seconds, 1.0), 0.0)
+	else:
+		snow_cover = 0.0
+	_snow_timer -= delta
+	if _snow_timer <= 0.0:
+		_snow_timer = 0.4
+		if terrain != null and absf(snow_cover - _snow_sent) > 0.002 and terrain.has_method("set_snow_cover"):
+			_snow_sent = snow_cover
+			terrain.call("set_snow_cover", snow_cover)
+
+
 func _update_wind(delta: float) -> void:
 	_wind_yaw += _noise.get_noise_1d(_t * 0.03) * delta * wind_drift * 0.5
 	wind_direction = Vector3(cos(_wind_yaw), 0.0, sin(_wind_yaw))
@@ -532,7 +571,17 @@ func _guard_light_discs() -> void:
 	var root := get_tree().current_scene
 	if root == null:
 		return
-	for n in root.find_children("*", "DirectionalLight3D", true, false):
+	# PERFORMANCE: walking the whole scene tree is slow, so the light list is cached and only re-scanned every ~8 seconds.
+	_disc_rescan -= 1
+	if _disc_rescan <= 0 or _disc_lights.is_empty():
+		_disc_rescan = 8
+		_disc_lights.clear()
+		for n in root.find_children("*", "DirectionalLight3D", true, false):
+			_disc_lights.append(n)
+	for n in _disc_lights:
+		if not is_instance_valid(n):
+			_disc_rescan = 0
+			continue
 		var dl := n as DirectionalLight3D
 		if dl.sky_mode != DirectionalLight3D.SKY_MODE_LIGHT_ONLY:
 			dl.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_ONLY
@@ -981,6 +1030,44 @@ func _make_particles() -> void:
 	add_child(_splash_p)
 	_splash_p.top_level = true
 
+	# Tiny droplets that jump up where the rain hits (they share the same spots as the rings)
+	var dq := QuadMesh.new()
+	dq.size = Vector2(0.07, 0.07)
+	var dmat := StandardMaterial3D.new()
+	dmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	dmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	dmat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	dmat.vertex_color_use_as_albedo = true
+	dmat.albedo_color = Color(0.85, 0.92, 1.0, 0.7)
+	dq.material = dmat
+	_drop_p = GPUParticles3D.new()
+	_drop_p.amount = 500
+	_drop_p.lifetime = 0.45
+	_drop_p.local_coords = false
+	_drop_p.visibility_aabb = AABB(Vector3(-30, -5, -30), Vector3(60, 10, 60))
+	_drop_p.draw_pass_1 = dq
+	_drop_p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var dpm := ParticleProcessMaterial.new()
+	dpm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	dpm.emission_box_extents = Vector3(18, 0.0, 18)
+	dpm.direction = Vector3(0, 1, 0)
+	dpm.spread = 55.0
+	dpm.initial_velocity_min = 0.8
+	dpm.initial_velocity_max = 2.4
+	dpm.gravity = Vector3(0, -9.8, 0)
+	dpm.scale_min = 0.6
+	dpm.scale_max = 1.3
+	var dg := Gradient.new()
+	dg.colors = PackedColorArray([Color(1, 1, 1, 0.8), Color(1, 1, 1, 0.0)])
+	dg.offsets = PackedFloat32Array([0.0, 1.0])
+	var dgt := GradientTexture1D.new()
+	dgt.gradient = dg
+	dpm.color_ramp = dgt
+	_drop_p.process_material = dpm
+	_drop_p.emitting = false
+	add_child(_drop_p)
+	_drop_p.top_level = true
+
 	# ----- petals / leaves carried by the wind (pink, to match the blossom trees) -----
 	var pq := QuadMesh.new()
 	pq.size = Vector2(0.11, 0.07)
@@ -1032,47 +1119,109 @@ func _update_precipitation() -> void:
 	var hail: float = _cur["hail"]
 	var snow: float = _cur["snow"]
 
+	# Under the surface of a lake or the sea there is no rain, hail, snow, splashes or blown petals at all.
+	var under := false
+	if terrain != null and terrain.get("water_enabled") == true and terrain.has_method("height_at"):
+		var wl := float(terrain.get("water_level"))
+		under = cp.y < wl - 0.05 and float(terrain.call("height_at", cp.x, cp.z)) < cp.y
+	for pn in [_rain_p, _hail_p, _snow_p, _splash_p, _drop_p, _petal_p]:
+		if pn != null:
+			(pn as Node3D).visible = not under
+	if under:
+		rain = 0.0
+		hail = 0.0
+		snow = 0.0
+
 	# rain: the streaks slant with the wind
 	_rain_p.global_position = cp + Vector3(0, 22, 0) - w2 * 0.4
 	_rain_p.emitting = rain > 0.02
 	_rain_p.amount_ratio = clampf(rain, 0.02, 1.0)
-	var rpm := _rain_p.process_material as ParticleProcessMaterial
-	rpm.direction = (Vector3(0, -1, 0) + w2 * 0.03).normalized()
-	_rain_mat.albedo_color = Color(0.72, 0.78, 0.9, 0.12 + 0.3 * rain) * Color(1, 1, 1, 1) * lerpf(0.25, 1.0, _light_level)
-	_rain_mat.albedo_color.a = 0.12 + 0.3 * rain
+	# PERFORMANCE: material properties are only written when they changed enough to matter (each write is a call to the renderer).
+	var rdir := (Vector3(0, -1, 0) + w2 * 0.03).normalized()
+	if rdir.distance_squared_to(_p_rain_dir) > 0.00005:
+		_p_rain_dir = rdir
+		(_rain_p.process_material as ParticleProcessMaterial).direction = rdir
+	if rain > 0.02 and (absf(rain - _p_rain_a) > 0.01 or absf(_light_level - _p_rain_l) > 0.01):
+		_p_rain_a = rain
+		_p_rain_l = _light_level
+		_rain_mat.albedo_color = Color(0.72, 0.78, 0.9, 0.12 + 0.3 * rain) * lerpf(0.25, 1.0, _light_level)
+		_rain_mat.albedo_color.a = 0.12 + 0.3 * rain
 
 	_hail_p.global_position = cp + Vector3(0, 20, 0) - w2 * 0.35
 	_hail_p.emitting = hail > 0.02
 	_hail_p.amount_ratio = clampf(hail, 0.02, 1.0)
-	(_hail_p.process_material as ParticleProcessMaterial).direction = (Vector3(0, -1, 0) + w2 * 0.04).normalized()
+	var hdir := (Vector3(0, -1, 0) + w2 * 0.04).normalized()
+	if hail > 0.02 and hdir.distance_squared_to(_p_hail_dir) > 0.00005:
+		_p_hail_dir = hdir
+		(_hail_p.process_material as ParticleProcessMaterial).direction = hdir
 
 	_snow_p.global_position = cp + Vector3(0, 13, 0) - w2 * 1.2
 	_snow_p.emitting = snow > 0.02
 	_snow_p.amount_ratio = clampf(snow, 0.02, 1.0)
-	(_snow_p.process_material as ParticleProcessMaterial).direction = (Vector3(0, -1, 0) + w2 * 0.12).normalized()
+	var sdir := (Vector3(0, -1, 0) + w2 * 0.12).normalized()
+	if snow > 0.02 and sdir.distance_squared_to(_p_snow_dir) > 0.00005:
+		_p_snow_dir = sdir
+		(_snow_p.process_material as ParticleProcessMaterial).direction = sdir
 
 	# splashes sit on the ground under the player
 	var on := rain_splashes and (rain > 0.08 or hail > 0.2)
 	_splash_p.emitting = on
+	_drop_p.emitting = on and snow_cover < 0.5
 	if on:
 		_splash_p.amount_ratio = clampf(maxf(rain, hail * 0.6), 0.05, 1.0)
 		var gp := Vector3(cp.x, 0, cp.z)
 		if player != null:
 			gp = Vector3(player.global_position.x, 0, player.global_position.z)
-		gp.y = _ground_y(gp.x, gp.z, player.global_position.y if player else cp.y - 1.6) + 0.05
-		_splash_p.global_position = gp
+		_update_splash_spots(gp)
+		_drop_p.amount_ratio = _splash_p.amount_ratio
 
 	# blown petals
-	var pet := petals_in_wind and wind_speed > 6.0
+	var pet := petals_in_wind and wind_speed > 6.0 and not under
 	_petal_p.emitting = pet
 	if pet:
 		var f := clampf((wind_speed - 6.0) / 20.0, 0.05, 1.0)
 		_petal_p.amount_ratio = f
 		_petal_p.global_position = cp + Vector3(0, 2.5, 0) - wind_direction * 18.0
-		var ppm := _petal_p.process_material as ParticleProcessMaterial
-		ppm.direction = (wind_direction + Vector3(0, 0.1, 0)).normalized()
-		ppm.initial_velocity_min = wind_speed * 0.6
-		ppm.initial_velocity_max = wind_speed * 1.0
+		_petal_tick += 1
+		if _petal_tick % 10 == 0:
+			var ppm := _petal_p.process_material as ParticleProcessMaterial
+			ppm.direction = (wind_direction + Vector3(0, 0.1, 0)).normalized()
+			ppm.initial_velocity_min = wind_speed * 0.6
+			ppm.initial_velocity_max = wind_speed * 1.0
+
+
+## The rain splashes sit exactly on the ground (hills, slopes and all), and on the surface of any lake or sea.
+## Around the player a set of random spots is picked once, with the real ground height at each, and only picked again after the player has walked a few metres.
+func _update_splash_spots(centre: Vector3) -> void:
+	if terrain == null or not terrain.has_method("height_at"):
+		var y0 := _ground_y(centre.x, centre.z, centre.y) + 0.05
+		_splash_p.global_position = Vector3(centre.x, y0, centre.z)
+		_drop_p.global_position = _splash_p.global_position
+		return
+	var cxz := Vector2(centre.x, centre.z)
+	if cxz.distance_squared_to(_splash_centre) < 36.0:
+		return
+	_splash_centre = cxz
+	var n := 512
+	var img := Image.create(n, 1, false, Image.FORMAT_RGBF)
+	var wl := -1e9
+	if terrain.get("water_enabled") == true:
+		wl = float(terrain.get("water_level"))
+	var r := 17.0
+	for i in n:
+		var a := _rng.randf() * TAU
+		var d := sqrt(_rng.randf()) * r
+		var dx := cos(a) * d
+		var dz := sin(a) * d
+		var h: float = terrain.call("height_at", centre.x + dx, centre.z + dz)
+		img.set_pixel(i, 0, Color(dx, maxf(h, wl) + 0.05, dz))
+	var tex := ImageTexture.create_from_image(img)
+	for pp in [_splash_p, _drop_p]:
+		var m := (pp as GPUParticles3D).process_material as ParticleProcessMaterial
+		m.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_POINTS
+		m.emission_point_texture = tex
+		m.emission_point_count = n
+		(pp as GPUParticles3D).global_position = Vector3(centre.x, 0.0, centre.z)
 
 
 func _ground_y(x: float, z: float, fallback: float) -> float:
@@ -1690,6 +1839,7 @@ func _sway(dt: float) -> void:
 	var wd := wind_direction
 	var side0 := Vector3(-wd.z, 0.0, wd.x)
 	var t_s := _t
+	_sway_tick += 1
 	# put back any cell that is out of range or no longer built, or everything once the wind has dropped
 	for key in _swayed.keys():
 		var cc0: Vector3 = trees._cell_centre(key)
@@ -1716,30 +1866,49 @@ func _sway(dt: float) -> void:
 				_set_cell_buffer(key, (cells[key] as Dictionary)["buf"])
 				_swayed.erase(key)
 			continue
+		# PERFORMANCE: cells in the far half of the sway range only update every other tick (their motion is tiny anyway).
+		if dist > range1 * 0.6 and _swayed.has(key) and ((_sway_tick + key.x + key.y) & 1) == 1:
+			continue
 		var d: Dictionary = cells[key]
 		var src: PackedFloat32Array = d["buf"]
 		var out := src.duplicate()
 		var n: int = d["n"]
+		# one wind direction per cell (not per tree) saves a normalise and a sine per tree
+		var dirv := (wd + side0 * (0.3 * sin(t_s * 1.7 + (cc.x * 0.21 + cc.z * 0.17) * 1.3))).normalized()
+		var axis := Vector3.UP.cross(dirv).normalized()
+		var cx := cc.x * 0.21
+		var cz := cc.z * 0.17
+		var tl := t_s * 1.2
+		var tf := t_s * 2.9
+		var camp18 := camp * 0.18
+		var camp6 := camp * 0.6
+		var camp4 := camp * 0.4
 		for i in n:
 			var o := i * 12
 			if src[o + 5] == 0.0:
 				continue
-			var phase := (src[o + 3] + cc.x) * 0.21 + (src[o + 11] + cc.z) * 0.17
-			# a slow lean that swells and eases, a gentler faster flutter on top, and a slow side-to-side drift
-			var a := camp * (0.6 + 0.4 * sin(t_s * 1.2 + phase)) + camp * 0.18 * sin(t_s * 2.9 + phase * 2.0)
-			var dirv := (wd + side0 * (0.3 * sin(t_s * 1.7 + phase * 1.3))).normalized()
-			var r := Basis(Vector3.UP.cross(dirv).normalized(), a)
-			var bs := Basis(Vector3(src[o], src[o + 4], src[o + 8]), Vector3(src[o + 1], src[o + 5], src[o + 9]), Vector3(src[o + 2], src[o + 6], src[o + 10]))
-			var b2 := r * bs
-			out[o] = b2.x.x
-			out[o + 1] = b2.y.x
-			out[o + 2] = b2.z.x
-			out[o + 4] = b2.x.y
-			out[o + 5] = b2.y.y
-			out[o + 6] = b2.z.y
-			out[o + 8] = b2.x.z
-			out[o + 9] = b2.y.z
-			out[o + 10] = b2.z.z
+			var phase := (src[o + 3] * 0.21 + cx) + (src[o + 11] * 0.17 + cz)
+			var a := camp6 + camp4 * sin(tl + phase) + camp18 * sin(tf + phase * 2.0)
+			var r := Basis(axis, a)
+			var x0 := src[o]
+			var x1 := src[o + 4]
+			var x2 := src[o + 8]
+			var y0 := src[o + 1]
+			var y1 := src[o + 5]
+			var y2 := src[o + 9]
+			var z0 := src[o + 2]
+			var z1 := src[o + 6]
+			var z2 := src[o + 10]
+			# r * bs, written out column by column
+			out[o] = r.x.x * x0 + r.y.x * x1 + r.z.x * x2
+			out[o + 4] = r.x.y * x0 + r.y.y * x1 + r.z.y * x2
+			out[o + 8] = r.x.z * x0 + r.y.z * x1 + r.z.z * x2
+			out[o + 1] = r.x.x * y0 + r.y.x * y1 + r.z.x * y2
+			out[o + 5] = r.x.y * y0 + r.y.y * y1 + r.z.y * y2
+			out[o + 9] = r.x.z * y0 + r.y.z * y1 + r.z.z * y2
+			out[o + 2] = r.x.x * z0 + r.y.x * z1 + r.z.x * z2
+			out[o + 6] = r.x.y * z0 + r.y.y * z1 + r.z.y * z2
+			out[o + 10] = r.x.z * z0 + r.y.z * z1 + r.z.z * z2
 		_set_cell_buffer(key, out)
 		_swayed[key] = true
 
@@ -2141,6 +2310,7 @@ render_mode blend_mix, depth_draw_opaque, cull_back, shadows_disabled;
 uniform float amount = 0.0;
 uniform float rain = 0.0;
 uniform float tm = 0.0;
+instance uniform float grow = 0.0;
 
 float hash21(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
@@ -2157,8 +2327,8 @@ float vnoise(vec2 p) {
 void fragment() {
 	vec2 p = UV * 2.0 - 1.0;
 	float wob = vnoise(UV * 6.0) * 0.35 + vnoise(UV * 13.0 + 4.0) * 0.12;
-	float r = length(p) + wob - 0.25;
-	float edge = 1.0 - smoothstep(0.55, 0.95, r);
+	float r = length(p) / max(grow, 0.08) + wob - 0.25;
+	float edge = (1.0 - smoothstep(0.55, 0.95, r)) * smoothstep(0.0, 0.25, grow);
 	vec2 nrm = vec2(0.0);
 	for (int k = 0; k < 2; k++) {
 		vec2 g = UV * (7.0 + float(k) * 4.0) + float(k) * 13.7;
@@ -2190,9 +2360,21 @@ func _make_puddle_material() -> void:
 func _update_puddles(delta: float) -> void:
 	if not puddles or terrain == null or player == null or _pud_mat == null:
 		return
-	_pud_mat.set_shader_parameter("amount", smoothstep(0.04, 0.45, wetness))
+	_pud_mat.set_shader_parameter("amount", smoothstep(0.02, 0.3, wetness))
 	_pud_mat.set_shader_parameter("rain", rain_level)
 	_pud_mat.set_shader_parameter("tm", _t)
+	# Each puddle fills up (and shrinks again as it dries) at its own pace; snow on the ground covers them.
+	var dry := 1.0 - clampf(snow_cover * 2.5, 0.0, 1.0)
+	for pk in _pud_nodes.keys():
+		var pn = _pud_nodes[pk]
+		if pn == null or not is_instance_valid(pn):
+			continue
+		var tgt := clampf((wetness - float(_pud_start.get(pk, 0.1))) / 0.4, 0.0, 1.0) * dry
+		var gcur := float(_pud_grow.get(pk, 0.0))
+		if absf(tgt - gcur) > 0.0005:
+			gcur = move_toward(gcur, tgt, delta * (0.06 + rain_level * 0.1))
+			_pud_grow[pk] = gcur
+			(pn as MeshInstance3D).set_instance_shader_parameter("grow", gcur)
 	_pud_timer -= delta
 	if _pud_timer > 0.0:
 		return
@@ -2226,6 +2408,17 @@ func _update_puddles(delta: float) -> void:
 					_pud_nodes[key] = null                  # too steep for water to sit
 					keep[key] = true
 					continue
+				if terrain != null and terrain.get("water_enabled") == true and y0 < float(terrain.get("water_level")) + 0.4:
+					_pud_nodes[key] = null                  # that is already a lake or the sea
+					keep[key] = true
+					continue
+				# Water gathers in hollows: bumps and ridges only get a puddle now and then.
+				var ring := (_ground_y(px + 3.0, pz, y0) + _ground_y(px - 3.0, pz, y0) + _ground_y(px, pz + 3.0, y0) + _ground_y(px, pz - 3.0, y0)) * 0.25
+				if ring - y0 < -0.02 and float((h >> 4) & 0xFF) / 255.0 > 0.15:
+					_pud_nodes[key] = null
+					keep[key] = true
+					continue
+				_pud_start[key] = 0.04 + 0.32 * float((h >> 12) & 0xFF) / 255.0    # how wet it has to be before this one starts to fill
 				var pm := PlaneMesh.new()
 				pm.size = Vector2(rr * 2.0, rr * 2.0)
 				var mi := MeshInstance3D.new()
@@ -2234,6 +2427,7 @@ func _update_puddles(delta: float) -> void:
 				mi.top_level = true
 				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				add_child(mi)
+				mi.set_instance_shader_parameter("grow", 0.0)
 				mi.global_transform = Transform3D(Basis(Quaternion(Vector3.UP, nrm)) * Basis(Vector3.UP, float(h & 0xFF) / 40.0), Vector3(px, y0 + 0.04, pz))
 				_pud_nodes[key] = mi
 	for key in _pud_nodes.keys():
@@ -2242,6 +2436,8 @@ func _update_puddles(delta: float) -> void:
 			if n != null and is_instance_valid(n):
 				(n as Node).queue_free()
 			_pud_nodes.erase(key)
+			_pud_grow.erase(key)
+			_pud_start.erase(key)
 
 
 # =====================================================================================================

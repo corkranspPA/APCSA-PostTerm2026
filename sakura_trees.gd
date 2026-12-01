@@ -152,7 +152,8 @@ func _process(delta: float) -> void:
 	_timer -= delta
 	if _timer <= 0.0:
 		_timer = update_interval
-		_update(_focus())
+		if _update_needed():
+			_update(_focus())
 
 	var n := 0
 	while n < cells_per_frame and _build_queue.size() > 0:
@@ -309,6 +310,9 @@ func _get_cell(key: Vector2i) -> Dictionary:
 	var cc := _cell_centre(key)
 
 	# The marked blockers are looked up once per cell (not once per tree).
+	var _water_y := -1e9
+	if terrain.get("water_enabled") == true:
+		_water_y = float(terrain.get("water_level"))
 	var bpos := PackedVector2Array()
 	var brad := PackedFloat32Array()
 	for b in get_tree().get_nodes_in_group(blocker_group):
@@ -347,6 +351,8 @@ func _get_cell(key: Vector2i) -> Dictionary:
 			var h: float = terrain.height_at(x, z)
 			if h > max_tree_height:
 				continue
+			if h < _water_y + 0.7:
+				continue                                              # no trees in lakes, rivers or the sea
 			# Thinner and thinner towards the top of a mountain (a tree line) instead of a hard cut-off.
 			if keep_r > dens * (1.0 - smoothstep(tree_line_start, max_tree_height, h)):
 				continue
@@ -449,6 +455,28 @@ func _focus() -> Vector3:
 		return player.global_position
 	var cam := get_viewport().get_camera_3d()
 	return cam.global_position if cam else Vector3.ZERO
+
+
+# PERFORMANCE: the tree-area check is skipped while you hardly move (and no enemy changed cell); it still runs once a second.
+var _tu_pos := Vector3(1e9, 0.0, 0.0)
+var _tu_time := -1e9
+var _tu_sig := 0
+
+
+func _update_needed() -> bool:
+	var now := Time.get_ticks_msec() / 1000.0
+	var fp := _focus()
+	var sig := 0
+	for e in get_tree().get_nodes_in_group("enemy"):
+		if e is Node3D:
+			var ec := _cell_of((e as Node3D).global_position)
+			sig = sig * 31 + ec.x * 7919 + ec.y
+	if now - _tu_time < 1.0 and fp.distance_squared_to(_tu_pos) < 4.0 and sig == _tu_sig:
+		return false
+	_tu_time = now
+	_tu_pos = fp
+	_tu_sig = sig
+	return true
 
 
 func _update(pos: Vector3) -> void:
