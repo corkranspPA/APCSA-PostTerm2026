@@ -1,203 +1,144 @@
-extends Node3D
-## Scatters copies of your enemy around the endless world.
-## Add this to a Node3D anywhere in the scene (main.tscn) and attach the script. It finds the player, the terrain
-## (your ground_chunks node) and your enemy scene by itself.
-##
-## - Copies appear at random spots around the player (never right next to you), on the ground, not on steep slopes,
-##   and never inside a tree (it finds the sakura_trees.gd node by itself; with no trees in the scene this is skipped).
-## - New copies are held invisible and frozen for a moment until the ground under them has loaded, so they never fall through.
-## - Copies that end up far behind you are removed and new ones appear somewhere else ahead, so enemies are
-##   always scattered around wherever you walk. Dead enemies are left alone so they can finish their death and respawn
-##   the way your enemy script already does.
-## - Your original enemy stays where it is and keeps working as before.
+extends Node
+## Spawns enemies at random spots near the player instead of having them placed in the scene.
+## Add this to a plain Node in your main scene. On start it takes the enemy that is already in the scene as the template
+## (or use the enemy_scene slot), removes every pre-placed enemy, and from then on keeps `max_enemies` alive near you.
+## Any enemy that ends up further than despawn_distance from the player is removed at once.
 
-# -------------------------
-# SETUP
-# -------------------------
-@export var enemy_scene: PackedScene                   # leave empty to use the path below (or the scene your existing enemy came from)
-@export var enemy_scene_path := "res://Enemy.tscn"
-@export var terrain: Node                              # the ground_chunks node (found automatically)
-@export var player: Node3D                             # found automatically (group "player")
-@export var trees: Node                                # the sakura_trees node (found automatically, optional)
+@export var enemy_scene: PackedScene                   # leave empty to copy the enemy already in the scene
+@export var terrain: Node                              # the ground_chunks node (leave empty to find a node with height_at)
+@export var player: Node3D                             # leave empty to use the node in group "player"
+@export var max_enemies := 1                           # how many living enemies to keep around you
+@export var min_spawn_distance := 25.0                 # never closer than this to the player (metres)
+@export var max_spawn_distance := 60.0                 # never further than this
+@export var despawn_distance := 90.0                   # any enemy further away than this is removed immediately
+@export var respawn_delay := 20.0                      # seconds after one DIES before a new one appears somewhere else
+@export var despawn_replace_delay := 3.0               # seconds before a replacement appears after one is removed for being too far away
+@export var min_spot_change := 30.0                    # a new enemy never appears within this distance of where the last one appeared
+@export var spawn_on_land_only := true                 # skip spots that are in water
+@export var remove_corpses := true                     # dead enemies are also cleaned up once they are far away
 
-# -------------------------
-# HOW MANY AND WHERE
-# -------------------------
-@export var max_enemies := 20                          # copies alive at once (your original isn't counted)
-@export var min_spawn_distance := 50.0                 # never closer to you than this (metres)
-@export var max_spawn_distance := 350.0                # never further from you than this
-@export var despawn_distance := 500.0                  # copies further than this from you are removed and re-spawned closer
-@export var despawn_after_unseen := 30.0               # a copy is removed this many seconds after the ground under it has disappeared from view
-@export var behind_keep_range := 80.0                  # ...unless it is behind you and closer than this (metres), so enemies chasing you from behind aren't lost
-@export var spawn_interval := 1.5                      # seconds between new copies while below the maximum
-@export var max_slope_degrees := 38.0                  # won't spawn on ground steeper than this (raised so mountain slopes work)
-@export var spawn_height_offset := 1.5                 # starts this far above the ground
-@export var tree_clearance := 2.0                      # stays at least this many metres away from tree trunks
-
-var _spawned: Array[Node3D] = []
-var _pending: Array = []                               # copies waiting for their ground: { "node": Node3D, "age": float }
-var _timer := 0.0
-var _unseen_timer := 0.0
-var _ready_done := false
+var _template: PackedScene
+var _template_node: Node3D                             # fallback copy when the placed enemy is not its own scene file
+var _timer := 0.5
+var _check := 0.0
+var _last_alive := 0
+var _removed_far := false
+var _last_spot := Vector3(1e9, 0.0, 1e9)
 
 
 func _ready() -> void:
-	# Wait two frames so the player, the terrain and the first ground chunks exist.
-	await get_tree().process_frame
-	await get_tree().process_frame
-	_find_things()
-	if enemy_scene == null or terrain == null or player == null:
-		return
-	_ready_done = true
-	for i in max_enemies:                               # first scatter all at once
-		_try_spawn()
+	_resolve.call_deferred()
 
 
-func _find_things() -> void:
-	var root := get_tree().current_scene
-	if player == null:
-		player = get_tree().get_first_node_in_group("player") as Node3D
-	if player == null:
-		push_error("enemy_spawner: couldn't find the player. Put the player in group 'player'.")
-
-	if terrain == null and root:
-		for n in root.find_children("*", "Node3D", true, false):
-			if n.has_method("height_at") and n.has_method("has_collision_at"):
-				terrain = n
-				break
-	if terrain == null:
-		push_error("enemy_spawner: couldn't find the terrain node (the one with ground_chunks.gd). Drag it into Terrain.")
-
-	# The tree scatter node (optional)
-	if trees == null and root:
-		for n in root.find_children("*", "Node3D", true, false):
-			if n.has_method("is_blocked_at"):
-				trees = n
-				break
-
-	if enemy_scene == null:
-		if ResourceLoader.exists(enemy_scene_path):
-			enemy_scene = load(enemy_scene_path) as PackedScene
-		else:
-			var existing := get_tree().get_first_node_in_group("enemy")
-			if existing and existing.scene_file_path != "":
-				enemy_scene = load(existing.scene_file_path) as PackedScene
-	if enemy_scene == null:
-		push_error("enemy_spawner: couldn't find your enemy scene. Drag Enemy.tscn into Enemy Scene.")
+func _resolve() -> void:
+	if enemy_scene != null:
+		_template = enemy_scene
+	for e in get_tree().get_nodes_in_group("enemy"):
+		if _template == null and _template_node == null:
+			if e.scene_file_path != "":
+				_template = load(e.scene_file_path) as PackedScene
+			else:
+				_template_node = e.duplicate() as Node3D
+		e.queue_free()                                  # nothing is pre-spawned any more
+	if _template == null and _template_node == null:
+		push_warning("enemy_spawner: no enemy_scene set and no enemy found in the scene to copy")
 
 
 func _process(delta: float) -> void:
-	if not _ready_done or not is_instance_valid(player):
+	if _template == null and _template_node == null:
 		return
-
-	# Let a new copy start once the ground under it has loaded (or after 15 s regardless).
-	for i in range(_pending.size() - 1, -1, -1):
-		var p: Dictionary = _pending[i]
-		var e = p["node"]
-		if not is_instance_valid(e):
-			_pending.remove_at(i)
-			continue
-		p["age"] = float(p["age"]) + delta
-		if terrain.has_collision_at((e as Node3D).global_position) or float(p["age"]) > 15.0:
-			(e as Node3D).visible = true
-			(e as Node3D).set_physics_process(true)
-			(e as Node3D).set_meta("active", true)
-			_pending.remove_at(i)
-
-	_unseen_timer += delta
-	if _unseen_timer >= 0.5:
-		_check_unseen(_unseen_timer)
-		_unseen_timer = 0.0
-
+	var p := _get_player()
+	if p == null:
+		return
+	_check -= delta
+	if _check <= 0.0:
+		_check = 0.25
+		_despawn_far(p)
+	var alive := _alive_count()
+	if alive < _last_alive and not _removed_far:
+		_timer = respawn_delay                          # one died: nothing new for a good while
+	_removed_far = false
+	_last_alive = alive
 	_timer -= delta
-	if _timer <= 0.0:
-		_timer = spawn_interval
-		_remove_far_ones()
-		_try_spawn()
-
-
-## Counts how long each copy has been standing on ground that is no longer drawn. After despawn_after_unseen seconds
-## it is removed (a new one appears somewhere else later). The count restarts whenever its ground is drawn again, and
-## stays at zero while the enemy is behind you and within behind_keep_range. Dead enemies are never touched.
-func _check_unseen(dt: float) -> void:
-	var fwd := Vector3.ZERO
-	var cam := get_viewport().get_camera_3d()
-	if cam:
-		fwd = -cam.global_transform.basis.z
-		fwd.y = 0.0
-		fwd = fwd.normalized()
-
-	for i in range(_spawned.size() - 1, -1, -1):
-		var e := _spawned[i]
-		if not is_instance_valid(e):
-			_spawned.remove_at(i)
-			continue
-		if not e.has_meta("active") or e.get("is_dead") == true:
-			continue                                    # still waiting for its ground, or already dying
-		var pos := e.global_position
-		if terrain.is_drawn_at(pos):
-			e.set_meta("unseen", 0.0)
-			continue
-		var to := pos - player.global_position
-		to.y = 0.0
-		if fwd != Vector3.ZERO and to.length() > 0.01 and to.length() <= behind_keep_range and fwd.dot(to.normalized()) < 0.0:
-			e.set_meta("unseen", 0.0)                   # behind you, within range: keep it
-			continue
-		var t := float(e.get_meta("unseen", 0.0)) + dt
-		if t >= despawn_after_unseen:
-			e.queue_free()
-			_spawned.remove_at(i)
-		else:
-			e.set_meta("unseen", t)
-
-
-func _remove_far_ones() -> void:
-	for i in range(_spawned.size() - 1, -1, -1):
-		var e := _spawned[i]
-		if not is_instance_valid(e):
-			_spawned.remove_at(i)
-		elif e.get("is_dead") != true and e.global_position.distance_to(player.global_position) > despawn_distance:
-			e.queue_free()
-			_spawned.remove_at(i)
-
-
-func _try_spawn() -> void:
-	if _spawned.size() >= max_enemies:
+	if _timer > 0.0:
 		return
-	var spot = _pick_spot()
-	if spot == null:
+	if _alive_count() >= max_enemies:
+		_timer = 0.5
 		return
-	var e := enemy_scene.instantiate() as Node3D
-	if e == null:
-		return
-	e.visible = false
-	add_child(e)
-	e.global_position = spot
-	e.rotation.y = randf() * TAU
-	e.set_physics_process(false)                        # frozen until its ground exists
-	_spawned.append(e)
-	_pending.append({ "node": e, "age": 0.0 })
+	if _spawn_near(p):
+		_timer = 0.3
+	else:
+		_timer = 0.2                                    # no good spot found, try again soon
 
 
-## A random spot on the ground between min and max distance from the player, on gentle slope and not inside a tree.
-## Null if none was found.
-func _pick_spot() -> Variant:
-	var centre := player.global_position
-	var lo := min_spawn_distance * min_spawn_distance
-	var hi := max_spawn_distance * max_spawn_distance
-	for attempt in 12:
+func _get_player() -> Node3D:
+	if player and is_instance_valid(player):
+		return player
+	player = get_tree().get_first_node_in_group("player") as Node3D
+	return player
+
+
+func _terrain() -> Node:
+	if terrain and is_instance_valid(terrain):
+		return terrain
+	for n in get_tree().root.find_children("*", "Node", true, false):
+		if n.has_method("height_at"):
+			terrain = n
+			break
+	return terrain
+
+
+func _alive_count() -> int:
+	var c := 0
+	for e in get_tree().get_nodes_in_group("enemy"):
+		if e.is_queued_for_deletion():
+			continue
+		if e.get("is_dead") != true:
+			c += 1
+	return c
+
+
+func _despawn_far(p: Node3D) -> void:
+	var limit2 := despawn_distance * despawn_distance
+	for e in get_tree().get_nodes_in_group("enemy"):
+		var n := e as Node3D
+		if n == null or n.is_queued_for_deletion():
+			continue
+		if n.get("is_dead") == true and not remove_corpses:
+			continue
+		var d := n.global_position - p.global_position
+		d.y = 0.0
+		if d.length_squared() > limit2:
+			if n.get("is_dead") != true:
+				_removed_far = true
+				_timer = maxf(_timer, despawn_replace_delay)
+			n.queue_free()
+
+
+func _spawn_near(p: Node3D) -> bool:
+	var t := _terrain()
+	for i in 12:
 		var ang := randf() * TAU
-		var dist := sqrt(randf_range(lo, hi))           # square-root keeps them evenly spread over the area
-		var x := centre.x + cos(ang) * dist
-		var z := centre.z + sin(ang) * dist
-		var sx: float = terrain.height_at(x + 2.0, z) - terrain.height_at(x - 2.0, z)
-		var sz: float = terrain.height_at(x, z + 2.0) - terrain.height_at(x, z - 2.0)
-		var slope := rad_to_deg(atan(sqrt(sx * sx + sz * sz) / 4.0))
-		if slope > max_slope_degrees:
+		var dist := randf_range(min_spawn_distance, max_spawn_distance)
+		var x := p.global_position.x + cos(ang) * dist
+		var z := p.global_position.z + sin(ang) * dist
+		var y := p.global_position.y
+		if Vector2(x - _last_spot.x, z - _last_spot.z).length() < min_spot_change:
 			continue
-		var y := float(terrain.height_at(x, z)) + spawn_height_offset
-		# Never inside a tree
-		if trees != null and is_instance_valid(trees) and trees.is_blocked_at(Vector3(x, y, z), tree_clearance):
-			continue
-		return Vector3(x, y, z)
-	return null
+		if t != null:
+			if spawn_on_land_only and t.has_method("water_depth_at") and float(t.call("water_depth_at", x, z)) > 0.0:
+				continue
+			y = float(t.call("height_at", x, z))
+		var e: Node3D = null
+		if _template != null:
+			e = _template.instantiate() as Node3D
+		else:
+			e = _template_node.duplicate() as Node3D
+		if e.get("auto_respawn") != null:
+			e.set("auto_respawn", false)                # it is removed after it dies, not revived where it started
+		get_parent().add_child(e)
+		_last_spot = Vector3(x, y, z)
+		e.global_position = Vector3(x, y + 0.5, z)
+		e.rotation.y = randf() * TAU
+		return true
+	return false

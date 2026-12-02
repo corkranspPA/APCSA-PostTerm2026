@@ -76,6 +76,10 @@ extends Node3D
 @export var lake_max_radius := 150.0
 @export var lake_depth := 16.0
 @export var ponds_enabled := true
+@export var spawn_pond := true                         # a test pond right next to where you start, with an enemy floating in it (turn off when you are done looking at the swimming)
+@export var spawn_pond_offset := Vector2(0.0, -24.0)   # where its middle is, in metres from the world origin (x, z)
+@export var spawn_pond_radius := 12.0
+@export var spawn_pond_enemy := true
 @export_range(0.0, 1.0) var pond_chance := 0.3
 @export var pond_spacing := 150.0
 @export var pond_min_radius := 6.0
@@ -202,6 +206,22 @@ var _timer := 0.0
 var _ready_done := false
 
 
+## Puts a copy of an existing enemy into the spawn pond so you can watch it swim.
+func _place_pond_enemy() -> void:
+	await get_tree().create_timer(1.0).timeout
+	var src := get_tree().get_first_node_in_group("enemy") as Node3D
+	if src == null:
+		push_warning("terrain_chunks: spawn pond enemy: no node in group \"enemy\" to copy")
+		return
+	var e: Node3D = null
+	if src.scene_file_path != "":
+		e = (load(src.scene_file_path) as PackedScene).instantiate() as Node3D
+	else:
+		e = src.duplicate() as Node3D
+	src.get_parent().add_child(e)
+	e.global_position = Vector3(spawn_pond_offset.x, water_level - 0.5, spawn_pond_offset.y)
+
+
 func _ready() -> void:
 	_seed = seed_value if seed_value != 0 else randi()
 	print("terrain_chunks: seed = ", _seed)
@@ -229,6 +249,8 @@ func _ready() -> void:
 
 	_ready_done = true
 	_update_chunks()
+	if spawn_pond and spawn_pond_enemy and water_enabled:
+		_place_pond_enemy.call_deferred()
 	# Fill the area right around the player at once, so you never start in a void; the rest streams in.
 	while _queue.size() > 0 and (_queue.back() - _chunk_of(_focus_position())).length() <= float(always_load_radius) + 0.5:
 		_spawn(_queue.pop_back(), true)
@@ -418,7 +440,14 @@ func _carve_water(x: float, z: float, h: float) -> float:
 			var zone := smoothstep(0.55 - river_coverage * 1.1, 0.8 - river_coverage * 1.1, _n_zone.get_noise_2d(x, z))
 			var gate := zone * (1.0 - smoothstep(water_max_land_height, water_max_land_height + 15.0, h))
 			out = _basin(out, rn, river_width, river_depth, river_width * 1.4, 0.7, gate)
-	return lerpf(h, out, sw)
+	out = lerpf(h, out, sw)
+	if spawn_pond and water_enabled:
+		var pdx := x - spawn_pond_offset.x
+		var pdz := z - spawn_pond_offset.y
+		var pd := sqrt(pdx * pdx + pdz * pdz)
+		if pd < spawn_pond_radius + 14.0:
+			out = _basin(out, pd, spawn_pond_radius, pond_depth, 7.0, 0.6, 1.0)
+	return out
 
 
 ## How deep the water is at a spot (0 = dry land).

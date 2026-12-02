@@ -180,6 +180,7 @@ var _jelly_was_on_floor := true
 # RESPAWN
 # =========================
 @export var respawn_time := 5.0
+@export var auto_respawn := true                    # false = the body is removed after it fades instead of getting back up where it started (enemy_spawner.gd turns this off)
 var spawn_position: Vector3 = Vector3.ZERO
 var spawn_rotation: Vector3 = Vector3.ZERO
 
@@ -858,7 +859,13 @@ func die() -> void:
 	await get_tree().create_timer(death_fade_delay).timeout
 	is_fading = true
 
-	await get_tree().create_timer(death_fade_duration + respawn_time).timeout
+	await get_tree().create_timer(death_fade_duration + (respawn_time if auto_respawn else 0.0)).timeout
+	if not auto_respawn:
+		for n in [_death_rb, _death_face_rb, _limp_joint]:
+			if n != null and is_instance_valid(n):
+				n.queue_free()
+		queue_free()
+		return
 	_respawn()
 
 

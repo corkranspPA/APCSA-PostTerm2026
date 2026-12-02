@@ -352,11 +352,14 @@ func _generate(key: Vector3i) -> Dictionary:
 func _forest_weight(x: float, z: float, h: float, ny: float) -> float:
 	if x * x + z * z < _f_clear * _f_clear or h > _f_maxh or h < _ft_water_y + 0.7:
 		return 0.0
+	var shore := smoothstep(_ft_water_y + 0.7, _ft_water_y + 4.0, h)        # the far ground is coarse, so thin the forest out towards any shore
+	if shore <= 0.0:
+		return 0.0
 	if ny < cos(deg_to_rad(_f_slope)):
 		return 0.0
 	var f := smoothstep(_f_low, _f_high, _forest_noise.get_noise_2d(x, z))
 	var dens := lerpf(_f_min, _f_max, f) * (1.0 - smoothstep(_f_line, _f_maxh, h))
-	return smoothstep(0.0, _f_max * 0.8, dens)
+	return smoothstep(0.0, _f_max * 0.8, dens) * shore
 
 
 ## Reads the grove settings and noise from the tree script (the node that has is_blocked_at), if there is one.
@@ -633,8 +636,14 @@ func _ft_generate(key: Vector3i, here: Vector2) -> PackedFloat32Array:
 				continue
 			if keep_r > dens * (1.0 - smoothstep(_f_line, _f_maxh, h)):
 				continue
-			var sx: float = terrain.height_at(x + 2.0, z) - terrain.height_at(x - 2.0, z)
-			var sz: float = terrain.height_at(x, z + 2.0) - terrain.height_at(x, z - 2.0)
+			var hxp: float = terrain.height_at(x + 2.0, z)
+			var hxm: float = terrain.height_at(x - 2.0, z)
+			var hzp: float = terrain.height_at(x, z + 2.0)
+			var hzm: float = terrain.height_at(x, z - 2.0)
+			if minf(minf(hxp, hxm), minf(hzp, hzm)) < _ft_water_y + 0.9:
+				continue                                              # no tree whose roots would be at the water's edge
+			var sx: float = hxp - hxm
+			var sz: float = hzp - hzm
 			var slope_t := sqrt(sx * sx + sz * sz) / 4.0
 			if rad_to_deg(atan(slope_t)) > _f_slope:
 				continue
