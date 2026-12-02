@@ -353,6 +353,8 @@ func _get_cell(key: Vector2i) -> Dictionary:
 				continue
 			if h < _water_y + 0.7:
 				continue                                              # no trees in lakes, rivers or the sea
+			if _water_y > -1e8 and terrain.has_method("is_wet_at") and terrain.call("is_wet_at", x, z, 2.0):
+				continue                                           # not in or beside a river or pond
 			# Thinner and thinner towards the top of a mountain (a tree line) instead of a hard cut-off.
 			if keep_r > dens * (1.0 - smoothstep(tree_line_start, max_tree_height, h)):
 				continue

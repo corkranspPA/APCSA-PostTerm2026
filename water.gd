@@ -30,6 +30,13 @@ extends Node3D
 @export var shore_search_radius := 420.0               # how far a swimming goblin looks for dry land
 @export var affect_enemies := true                      # goblins wade and swim too
 
+@export_group("Rivers and waterfalls")
+@export var river_view_distance := 900.0               # rivers, ponds and waterfalls this close to you are drawn
+@export var current_strength := 1.0                    # how hard a river pushes you downstream (0 = none)
+@export var waterfall_mist := true                     # mist and spray where a river drops over a cliff, and bubbles at springs
+@export var flow_response := 25.0                      # seconds the rivers and lakes take to rise and fall after rain or snowmelt
+@export var rain_raises_water := true                  # rain, wet soil and melting snow swell the rivers and raise the lakes a little
+
 @export_group("Underwater")
 @export var underwater_tint := Color(0.05, 0.28, 0.40, 0.55)
 
@@ -95,6 +102,78 @@ void fragment() {
 }
 """
 
+const RIVER_SHADER := """
+shader_type spatial;
+render_mode cull_disabled, depth_draw_opaque, shadows_disabled, specular_schlick_ggx;
+
+uniform sampler2D normal_a : hint_normal, repeat_enable, filter_linear_mipmap;
+uniform sampler2D normal_b : hint_normal, repeat_enable, filter_linear_mipmap;
+uniform sampler2D depth_tex : hint_depth_texture, repeat_disable, filter_nearest;
+uniform vec3 shallow_color : source_color = vec3(0.1, 0.55, 0.58);
+uniform vec3 deep_color : source_color = vec3(0.02, 0.13, 0.27);
+uniform vec3 foam_color : source_color = vec3(0.92, 0.96, 1.0);
+uniform float clarity = 0.9;
+uniform float tm = 0.0;
+uniform float flow = 1.0;
+uniform float rise = 0.0;
+uniform float still = 0.0;
+
+varying float v_steep;
+varying float v_vdist;
+
+void vertex() {
+	v_steep = COLOR.b;
+	vec2 ld = COLOR.rg * 2.0 - 1.0;
+	float k = flow - 1.0;
+	VERTEX.xz += ld * UV.x * k * 0.35 * COLOR.a * 12.0 * (1.0 - still);
+	VERTEX.y += rise;
+	vec4 w = MODEL_MATRIX * vec4(VERTEX, 1.0);
+	v_vdist = length((VIEW_MATRIX * w).xyz);
+}
+
+void fragment() {
+	float lat = UV.x;
+	float along = UV.y;
+	float spd = mix((0.7 + v_steep * 3.4) * flow, 0.04, still);
+	vec2 a1 = vec2(lat * 0.5, along * 0.10 - tm * spd * 0.10);
+	vec2 a2 = vec2(lat * 0.8 + 0.37, along * 0.17 - tm * spd * 0.17);
+	vec2 a3 = vec2(lat * 1.4, along * 0.45 - tm * spd * 0.45);
+	vec2 s1 = mix(a1, vec2(lat, along) * 0.05 + vec2(tm * 0.01, tm * 0.007), still);
+	vec2 s2 = mix(a2, vec2(lat, along) * 0.11 + vec2(-tm * 0.02, tm * 0.014), still);
+	vec3 n1 = texture(normal_a, s1).xyz * 2.0 - 1.0;
+	vec3 n2 = texture(normal_b, s2).xyz * 2.0 - 1.0;
+	vec3 n3 = texture(normal_a, a3).xyz * 2.0 - 1.0;
+	float far_fade = 1.0 - smoothstep(60.0, 500.0, v_vdist);
+	vec3 nrm = normalize(vec3((n1.xy * 0.9 + n2.xy * 0.7) * (0.8 + v_steep * 1.4) + n3.xy * 0.3 * far_fade, 1.0));
+	NORMAL_MAP = nrm * 0.5 + 0.5;
+	NORMAL_MAP_DEPTH = 1.0;
+
+	float d = texture(depth_tex, SCREEN_UV).x;
+	vec3 ndc = vec3(SCREEN_UV * 2.0 - 1.0, d);
+	vec4 vp = INV_PROJECTION_MATRIX * vec4(ndc, 1.0);
+	vp.xyz /= vp.w;
+	float thick = max(-vp.z + VERTEX.z, 0.0);
+	if (!FRONT_FACING) {
+		thick = 3.0;
+	}
+	float depth_k = 1.0 - exp(-thick * (0.45 - clarity * 0.25));
+	vec3 col = mix(shallow_color, deep_color, clamp(depth_k, 0.0, 1.0) * 0.85);
+
+	float streak = texture(normal_b, vec2(lat * 1.7, along * 0.35 - tm * spd * 0.35)).x;
+	float edge = smoothstep(1.0, 0.6, abs(lat));
+	float shore = 1.0 - smoothstep(0.0, 0.5, thick);
+	float foam = clamp(v_steep * (0.35 + streak * 1.1) + shore * smoothstep(0.35, 0.65, streak) * 0.8 + (1.0 - edge) * 0.25 * streak, 0.0, 1.0);
+
+	ALBEDO = mix(col, foam_color, foam);
+	ROUGHNESS = mix(0.06, 0.55, foam);
+	SPECULAR = 0.6;
+	METALLIC = 0.0;
+	float a = clamp(1.0 - exp(-thick * (1.4 + (1.0 - clarity) * 3.0)), 0.0, 1.0);
+	float head = mix(smoothstep(0.0, 14.0, along), 1.0, still);                  // the spring end of a river fades in instead of ending in a hard edge
+	ALPHA = clamp((mix(0.0, 0.92, a) + foam * 0.7) * mix(1.0, edge, 0.85) * head, 0.0, 1.0);
+}
+"""
+
 const UNDER_SHADER := """
 shader_type canvas_item;
 uniform vec4 tint : source_color = vec4(0.05, 0.28, 0.4, 0.55);
@@ -137,6 +216,22 @@ var _dive := false
 var _shore_queue: Array = []
 var _shore_time := {}
 var _rng := RandomNumberGenerator.new()
+var _river_mat: ShaderMaterial
+var _pond_mat: ShaderMaterial
+var _river_nodes := {}                                  # river id -> MeshInstance3D
+var _pond_nodes := {}                                   # "x,z" -> MeshInstance3D
+var _river_timer := 0.0
+var _river_pos := Vector3(1e9, 0, 1e9)
+var _falls: Array = []                                  # Vector4s (x, y, z, drop) of the waterfalls near the player
+var _springs: Array = []                                # Vector3s of the springs near the player
+var _mist: Array = []                                   # pooled GPUParticles3D
+var _bubbles: Array = []
+var _flow := 1.0
+var _prev_snow := 0.0
+var _melt := 0.0
+## How strongly the rivers are running (1 = normal; more after rain and snowmelt) and how far the water has risen (metres).
+var flow_amount := 1.0
+var water_rise := 0.0
 
 
 func _ready() -> void:
@@ -144,6 +239,8 @@ func _ready() -> void:
 	_find_things()
 	_make_surface()
 	_make_overlay()
+	_make_river_materials()
+	_make_particles()
 
 
 func _find_things() -> void:
@@ -247,7 +344,8 @@ func _process(delta: float) -> void:
 	if not _on:
 		_under.visible = false
 		return
-	_level = float(terrain.get("water_level"))
+	_update_flow(delta)
+	_level = float(terrain.get("water_level")) + water_rise
 
 	var cam := get_viewport().get_camera_3d()
 	var cp := cam.global_position if cam else (player.global_position if player else Vector3.ZERO)
@@ -263,11 +361,14 @@ func _process(delta: float) -> void:
 	_mat.set_shader_parameter("tm", _t)
 	_mat.set_shader_parameter("wave", wave_scale * (0.8 + clampf(wind / 14.0, 0.0, 1.5)))
 	_mat.set_shader_parameter("rain", clampf(rain, 0.0, 1.0))
+	_process_rivers(delta, cp)
 
 	# under the surface: a blue-green tint, and denser fog
 	var under := false
+	var lv := -1e9
 	if cam != null:
-		under = cp.y < _level - 0.02 and float(terrain.call("height_at", cp.x, cp.z)) < cp.y
+		lv = float(terrain.call("water_level_at", cp.x, cp.z))
+		under = lv > -1e8 and cp.y < lv - 0.02
 	player_underwater = under
 	_under_amount = move_toward(_under_amount, 1.0 if under else 0.0, delta * 6.0)
 	_under.visible = _under_amount > 0.01
@@ -276,7 +377,20 @@ func _process(delta: float) -> void:
 		tc.a *= _under_amount
 		_under_mat.set_shader_parameter("tint", tc)
 		_under_mat.set_shader_parameter("tm", _t)
-		_under_mat.set_shader_parameter("depth_k", clampf((_level - cp.y) / 25.0, 0.0, 1.0))
+		_under_mat.set_shader_parameter("depth_k", clampf((lv - cp.y) / 25.0, 0.0, 1.0))
+
+
+func _process_rivers(delta: float, cp: Vector3) -> void:
+	_river_timer -= delta
+	if _river_timer <= 0.0 and Vector2(cp.x - _river_pos.x, cp.z - _river_pos.z).length() > 25.0 or _river_timer < -3.0:
+		_river_timer = 0.0
+		_refresh_rivers(cp)
+	if _river_mat != null:
+		_river_mat.set_shader_parameter("tm", _t)
+		_river_mat.set_shader_parameter("flow", flow_amount)
+		_river_mat.set_shader_parameter("rise", water_rise)
+		_pond_mat.set_shader_parameter("tm", _t)
+		_pond_mat.set_shader_parameter("rise", water_rise)
 
 
 func _physics_process(delta: float) -> void:
@@ -320,7 +434,9 @@ func _physics_process(delta: float) -> void:
 ## The nearest dry (or wadeable) ground to a point: it looks outwards in rings in 24 directions and takes the first land it finds.
 ## If there is none in range (the middle of an ocean) it heads out through the nearest edge of the ocean instead.
 func _find_shore(p: Vector3) -> Vector3:
-	var wl := _level
+	var wl := float(terrain.call("water_level_at", p.x, p.z))
+	if wl < -1e8:
+		wl = _level
 	var off := _rng.randf() * TAU
 	var step := 6.0
 	var r := step
@@ -382,13 +498,16 @@ func _body_dims(b: CharacterBody3D) -> Vector2:
 ## Wading slows you, deep water makes you float and swim. Returns true while floating.
 func _swim(b: CharacterBody3D, delta: float, is_player: bool) -> bool:
 	var p := b.global_position
-	var ground: float = terrain.call("height_at", p.x, p.z)
-	if ground >= _level - 0.02:
+	var lvl: float = terrain.call("water_level_at", p.x, p.z)        # this spot's own water height (a river, a pond, or the lakes and sea)
+	if lvl < -1e8:
 		return false
+	var cur := Vector3.ZERO
+	if current_strength > 0.0:
+		cur = terrain.call("river_flow_at", p.x, p.z)
 	var dims := _body_dims(b)
 	var feet := dims.x
 	var hgt := dims.y
-	var over := _level - feet                           # how much water is over the feet
+	var over := lvl - feet                           # how much water is over the feet
 	var sdepth := minf(swim_depth, hgt * 0.5)           # you swim once the water is about waist deep (smaller bodies, like goblins, sooner)
 	var wdepth := minf(wade_depth, sdepth * 0.5)
 	if over < wdepth:
@@ -400,6 +519,7 @@ func _swim(b: CharacterBody3D, delta: float, is_player: bool) -> bool:
 		var k := clampf((over - wdepth) / maxf(sdepth - wdepth, 0.01), 0.0, 1.0)
 		var cap := lerpf(1.0, 1.0 - wade_slow, k)
 		flat *= lerpf(1.0, cap, 1.0 - exp(-delta * 8.0))
+		flat += Vector2(cur.x, cur.y) * cur.z * current_strength * delta * 2.0
 		b.velocity = Vector3(flat.x, v.y, flat.y)
 		return false
 
@@ -434,7 +554,7 @@ func _swim(b: CharacterBody3D, delta: float, is_player: bool) -> bool:
 			if hold_up:
 				target.y += dive_speed
 			# touching the surface from below ends the dive (you float again)
-			if head_y > _level - 0.05 and target.y >= -0.1 and (hold_up or target.y > 0.2):
+			if head_y > lvl - 0.05 and target.y >= -0.1 and (hold_up or target.y > 0.2):
 				_dive = false
 			b.velocity = v.lerp(target, 1.0 - exp(-delta * 4.0))
 			return true
@@ -451,7 +571,8 @@ func _swim(b: CharacterBody3D, delta: float, is_player: bool) -> bool:
 			flat *= 1.0 - minf(delta * 0.6, 0.5)
 	elif sp > top_speed:
 		flat = flat / sp * lerpf(sp, top_speed, 1.0 - exp(-delta * 6.0))
-	var rest_feet := _level - hgt * 0.7                 # feet hang this far under the surface when floating (head and shoulders stay out)
+	flat += Vector2(cur.x, cur.y) * cur.z * current_strength * delta * 4.0
+	var rest_feet := lvl - hgt * 0.7                 # feet hang this far under the surface when floating (head and shoulders stay out)
 	var want_vy := clampf((rest_feet - feet) * 2.5, -3.0, 3.0)
 	if is_player:
 		if InputMap.has_action(swim_up_action) and Input.is_action_pressed(swim_up_action):
@@ -460,3 +581,287 @@ func _swim(b: CharacterBody3D, delta: float, is_player: bool) -> bool:
 	var vy := move_toward(v.y, want_vy, 30.0 * delta)
 	b.velocity = Vector3(flat.x, vy, flat.y)
 	return true
+
+
+# -------------------------
+# THE WATER CYCLE: rivers, ponds, waterfalls, springs, and rain and snowmelt feeding them
+# -------------------------
+## Rain, wet soil and melting snow swell the rivers (faster, wider) and raise every water surface a little; dry spells let them drop.
+func _update_flow(delta: float) -> void:
+	var rain := 0.0
+	var sat := 0.0
+	var snow := 0.0
+	if weather != null and is_instance_valid(weather):
+		rain = clampf(float(weather.get("rain_level")), 0.0, 1.0)
+		var ss = weather.get("soil_saturation")
+		sat = clampf(float(ss), 0.0, 1.0) if ss != null else 0.0
+		var sc = weather.get("snow_cover")
+		snow = clampf(float(sc), 0.0, 1.0) if sc != null else 0.0
+	var melt_now := maxf(_prev_snow - snow, 0.0) / maxf(delta, 0.001)
+	_prev_snow = snow
+	_melt = lerpf(_melt, melt_now, 1.0 - exp(-delta * 0.5))
+	var target := 1.0
+	if rain_raises_water:
+		target = 0.8 + 0.3 * sat + 0.7 * rain + clampf(_melt * 80.0, 0.0, 0.6)
+	_flow = lerpf(_flow, target, 1.0 - exp(-delta / maxf(flow_response, 0.1)))
+	flow_amount = _flow
+	water_rise = clampf((_flow - 1.0) * 0.5, -0.1, 0.45)
+	terrain.set("water_rise", water_rise)
+
+
+func _make_river_materials() -> void:
+	var sh := Shader.new()
+	sh.code = RIVER_SHADER
+	_river_mat = ShaderMaterial.new()
+	_river_mat.shader = sh
+	_pond_mat = _river_mat.duplicate() as ShaderMaterial
+	_pond_mat.set_shader_parameter("still", 1.0)
+	for m in [_river_mat, _pond_mat]:
+		m.set_shader_parameter("normal_a", _noise_a)
+		m.set_shader_parameter("normal_b", _noise_b)
+		m.set_shader_parameter("shallow_color", shallow_color)
+		m.set_shader_parameter("deep_color", deep_color)
+		m.set_shader_parameter("foam_color", foam_color)
+		m.set_shader_parameter("clarity", clarity)
+
+
+func _make_particles() -> void:
+	var g := Gradient.new()
+	g.colors = PackedColorArray([Color(1, 1, 1, 1), Color(1, 1, 1, 0)])
+	var gt := GradientTexture2D.new()
+	gt.gradient = g
+	gt.fill = GradientTexture2D.FILL_RADIAL
+	gt.fill_from = Vector2(0.5, 0.5)
+	gt.fill_to = Vector2(1.0, 0.5)
+	gt.width = 64
+	gt.height = 64
+	var qm := QuadMesh.new()
+	qm.size = Vector2(1.6, 1.6)
+	var qmat := StandardMaterial3D.new()
+	qmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	qmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	qmat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	qmat.albedo_texture = gt
+	qmat.vertex_color_use_as_albedo = true
+	qmat.albedo_color = Color(1, 1, 1, 0.5)
+	qmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	qm.material = qmat
+	var ramp := Gradient.new()
+	ramp.colors = PackedColorArray([Color(1, 1, 1, 0.0), Color(1, 1, 1, 0.55), Color(1, 1, 1, 0.0)])
+	ramp.offsets = PackedFloat32Array([0.0, 0.25, 1.0])
+	var rt := GradientTexture1D.new()
+	rt.gradient = ramp
+	for i in 3:
+		var p := GPUParticles3D.new()
+		p.top_level = true
+		p.amount = 36
+		p.lifetime = 1.8
+		p.local_coords = false
+		p.visibility_aabb = AABB(Vector3(-30, -30, -30), Vector3(60, 60, 60))
+		var pm := ParticleProcessMaterial.new()
+		pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		pm.emission_box_extents = Vector3(2.0, 0.2, 2.0)
+		pm.direction = Vector3(0, 1, 0)
+		pm.spread = 55.0
+		pm.initial_velocity_min = 1.0
+		pm.initial_velocity_max = 3.2
+		pm.gravity = Vector3(0, -0.4, 0)
+		pm.scale_min = 0.6
+		pm.scale_max = 1.8
+		pm.color_ramp = rt
+		p.process_material = pm
+		p.draw_pass_1 = qm
+		p.emitting = false
+		p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(p)
+		_mist.append(p)
+	var bq := QuadMesh.new()
+	bq.size = Vector2(0.16, 0.16)
+	bq.material = qmat
+	for i in 2:
+		var b := GPUParticles3D.new()
+		b.top_level = true
+		b.amount = 16
+		b.lifetime = 1.2
+		b.local_coords = false
+		b.visibility_aabb = AABB(Vector3(-10, -10, -10), Vector3(20, 20, 20))
+		var bm := ParticleProcessMaterial.new()
+		bm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+		bm.emission_sphere_radius = 0.9
+		bm.direction = Vector3(0, 1, 0)
+		bm.spread = 25.0
+		bm.initial_velocity_min = 0.5
+		bm.initial_velocity_max = 1.3
+		bm.gravity = Vector3(0, -2.2, 0)
+		bm.color_ramp = rt
+		b.process_material = bm
+		b.draw_pass_1 = bq
+		b.emitting = false
+		b.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(b)
+		_bubbles.append(b)
+
+
+## Draws the rivers and ponds near the player (building their water ribbons once and dropping them again when far away).
+func _refresh_rivers(cp: Vector3) -> void:
+	_river_pos = cp
+	var res: Array = terrain.call("rivers_near", cp.x, cp.z, river_view_distance)
+	var rs: Array = res[0]
+	var ps: Array = res[1]
+	var keep := {}
+	_falls.clear()
+	_springs.clear()
+	for rv in rs:
+		var id: int = rv["id"]
+		keep[id] = true
+		if not _river_nodes.has(id):
+			var mi := MeshInstance3D.new()
+			mi.mesh = _ribbon_mesh(rv)
+			mi.material_override = _river_mat
+			mi.top_level = true
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			add_child(mi)
+			_river_nodes[id] = mi
+		for f in rv["falls"]:
+			var fv: Vector4 = f
+			if Vector2(fv.x - cp.x, fv.z - cp.z).length() < 160.0:
+				_falls.append(fv)
+	for id in _river_nodes.keys():
+		if not keep.has(id):
+			(_river_nodes[id] as Node).queue_free()
+			_river_nodes.erase(id)
+	var pkeep := {}
+	for pd in ps:
+		var key := "%d,%d" % [int(pd["x"]), int(pd["z"])]
+		pkeep[key] = true
+		if not _pond_nodes.has(key):
+			var pi := MeshInstance3D.new()
+			pi.mesh = _disc_mesh(pd)
+			pi.material_override = _pond_mat
+			pi.top_level = true
+			pi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			add_child(pi)
+			_pond_nodes[key] = pi
+		if int(pd["kind"]) == 1 and Vector2(float(pd["x"]) - cp.x, float(pd["z"]) - cp.z).length() < 90.0:
+			_springs.append(Vector3(float(pd["x"]), float(pd["level"]), float(pd["z"])))
+	for key in _pond_nodes.keys():
+		if not pkeep.has(key):
+			(_pond_nodes[key] as Node).queue_free()
+			_pond_nodes.erase(key)
+	_place_particles(cp)
+
+
+func _place_particles(cp: Vector3) -> void:
+	_falls.sort_custom(func(a: Vector4, b: Vector4) -> bool:
+		return Vector2(a.x - cp.x, a.z - cp.z).length() < Vector2(b.x - cp.x, b.z - cp.z).length())
+	for i in _mist.size():
+		var p := _mist[i] as GPUParticles3D
+		if waterfall_mist and i < _falls.size():
+			var f: Vector4 = _falls[i]
+			p.global_position = Vector3(f.x, f.y + 0.4 + water_rise, f.z)
+			(p.process_material as ParticleProcessMaterial).initial_velocity_max = clampf(1.5 + f.w * 0.5, 2.0, 6.0)
+			p.emitting = true
+		else:
+			p.emitting = false
+	_springs.sort_custom(func(a: Vector3, b: Vector3) -> bool:
+		return Vector2(a.x - cp.x, a.z - cp.z).length() < Vector2(b.x - cp.x, b.z - cp.z).length())
+	for i in _bubbles.size():
+		var b := _bubbles[i] as GPUParticles3D
+		if waterfall_mist and i < _springs.size():
+			var sp: Vector3 = _springs[i]
+			b.global_position = Vector3(sp.x, sp.y + 0.1 + water_rise, sp.z)
+			b.emitting = true
+		else:
+			b.emitting = false
+
+
+## A strip of water along a river: two vertices per point on the path. COLOR carries the sideways direction (r, g), how steep the
+## river is there (b, so waterfalls turn white and fast) and the width (a), which the shader uses to swell the river after rain.
+func _ribbon_mesh(rv: Dictionary) -> ArrayMesh:
+	var xs: PackedFloat32Array = rv["x"]
+	var zs: PackedFloat32Array = rv["z"]
+	var ys: PackedFloat32Array = rv["surf"]
+	var hws: PackedFloat32Array = rv["hw"]
+	var sts: PackedFloat32Array = rv["steep"]
+	var n := xs.size()
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var cols := PackedColorArray()
+	var idx := PackedInt32Array()
+	var dist := 0.0
+	for i in n:
+		var p := Vector2(xs[i], zs[i])
+		var tan := Vector2.ZERO
+		if i > 0:
+			tan += p - Vector2(xs[i - 1], zs[i - 1])
+		if i < n - 1:
+			tan += Vector2(xs[i + 1], zs[i + 1]) - p
+		tan = tan.normalized()
+		var nr := Vector2(-tan.y, tan.x)
+		var w: float = hws[i] + 0.8
+		var dy := 0.0
+		if i < n - 1:
+			dy = (ys[i + 1] - ys[i]) / maxf(Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length(), 0.1)
+		var nrm := Vector3(-dy * tan.x, 1.0, -dy * tan.y).normalized()
+		var col := Color(nr.x * 0.5 + 0.5, nr.y * 0.5 + 0.5, sts[i], clampf(float(hws[i]) / 12.0, 0.0, 1.0))
+		verts.append(Vector3(p.x + nr.x * w, ys[i], p.y + nr.y * w))
+		verts.append(Vector3(p.x - nr.x * w, ys[i], p.y - nr.y * w))
+		norms.append(nrm)
+		norms.append(nrm)
+		uvs.append(Vector2(-1.0, dist))
+		uvs.append(Vector2(1.0, dist))
+		cols.append(col)
+		cols.append(col)
+		if i < n - 1:
+			dist += Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length()
+			var a := i * 2
+			idx.append_array(PackedInt32Array([a, a + 1, a + 2, a + 1, a + 3, a + 2]))
+	var arr := []
+	arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = verts
+	arr[Mesh.ARRAY_NORMAL] = norms
+	arr[Mesh.ARRAY_TEX_UV] = uvs
+	arr[Mesh.ARRAY_COLOR] = cols
+	arr[Mesh.ARRAY_INDEX] = idx
+	var m := ArrayMesh.new()
+	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	return m
+
+
+## A round pool of still water (a river's pond, or a spring's pool).
+func _disc_mesh(pd: Dictionary) -> ArrayMesh:
+	var cx: float = pd["x"]
+	var cz: float = pd["z"]
+	var y: float = pd["level"]
+	var r: float = float(pd["r"]) + 0.8
+	var seg := 28
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var cols := PackedColorArray()
+	var idx := PackedInt32Array()
+	verts.append(Vector3(cx, y, cz))
+	norms.append(Vector3.UP)
+	uvs.append(Vector2(0.0, cz))
+	cols.append(Color(0.5, 0.5, 0.0, 0.0))
+	for i in seg:
+		var a := TAU * float(i) / float(seg)
+		var x := cx + cos(a) * r
+		var z := cz + sin(a) * r
+		verts.append(Vector3(x, y, z))
+		norms.append(Vector3.UP)
+		uvs.append(Vector2(x, z))
+		cols.append(Color(0.5, 0.5, 0.0, 0.0))
+		idx.append_array(PackedInt32Array([0, 1 + i, 1 + (i + 1) % seg]))
+	uvs[0] = Vector2(cx, cz)
+	var arr := []
+	arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = verts
+	arr[Mesh.ARRAY_NORMAL] = norms
+	arr[Mesh.ARRAY_TEX_UV] = uvs
+	arr[Mesh.ARRAY_COLOR] = cols
+	arr[Mesh.ARRAY_INDEX] = idx
+	var m := ArrayMesh.new()
+	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	return m

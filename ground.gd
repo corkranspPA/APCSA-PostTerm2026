@@ -76,16 +76,16 @@ extends Node3D
 @export var lake_max_radius := 150.0
 @export var lake_depth := 16.0
 @export var ponds_enabled := true
-@export var spawn_pond := true                         # a test pond right next to where you start, with an enemy floating in it (turn off when you are done looking at the swimming)
+@export var spawn_pond := false                         # a test pond right next to where you start, with an enemy floating in it (turn off when you are done looking at the swimming)
 @export var spawn_pond_offset := Vector2(0.0, -24.0)   # where its middle is, in metres from the world origin (x, z)
 @export var spawn_pond_radius := 12.0
-@export var spawn_pond_enemy := true
+@export var spawn_pond_enemy := false
 @export_range(0.0, 1.0) var pond_chance := 0.3
 @export var pond_spacing := 150.0
 @export var pond_min_radius := 6.0
 @export var pond_max_radius := 20.0
 @export var pond_depth := 5.0
-@export var rivers_enabled := true
+@export var rivers_enabled := false                    # the old straight-through rivers; the water cycle below replaces them
 @export var river_wavelength := 2400.0                 # bigger = rivers further apart
 @export var river_width := 0.03                        # roughly 12 m each side at the default (in noise units)
 @export var river_depth := 7.0
@@ -93,6 +93,17 @@ extends Node3D
 @export var water_max_land_height := 14.0              # lakes, ponds and rivers fade out on ground higher than this (so none on mountains)
 @export var sand_color := Color(0.80, 0.72, 0.50)      # beaches and lake shores
 @export_range(0.0, 1.0) var sand_amount := 0.9
+
+@export_group("Water cycle")
+@export var cycle_enabled := true                      # snowmelt rivers and springs that run downhill, with waterfalls, ending in lakes, ponds or the sea
+@export var cycle_snow_source_height := 40.0           # mountains taller than this feed a snowmelt river
+@export_range(0.0, 1.0) var cycle_spring_chance := 0.5 # chance that a hilly 600 m square holds a spring (a river that starts as a pool)
+@export var cycle_spring_min_height := 3.0             # springs only rise on ground higher than this
+@export var cycle_river_width := 1.0                   # 1 = normal; 2 = twice as wide rivers
+@export var cycle_max_length := 2400.0                 # how far a river runs before it ends in a pond (metres)
+@export var cycle_cell_size := 600.0                   # one possible river source per square of this size
+var water_rise := 0.0                                  # how far rain and snowmelt have raised every water surface (set by water.gd)
+var rivers: RiverNet
 
 @export_group("Snow build-up")
 @export var snow_line_high := 70.0                     # with a little snow on the ground, snow only settles above this height (the big mountains)
@@ -204,6 +215,7 @@ var _indices_cache := {}                               # grid resolution -> tria
 var _centre_chunk := Vector2i.ZERO                     # the chunk the player is in (updated with the view)
 var _timer := 0.0
 var _ready_done := false
+var _river_timer := 0.0
 
 
 ## Puts a copy of an existing enemy into the spawn pond so you can watch it swim.
@@ -226,6 +238,9 @@ func _ready() -> void:
 	_seed = seed_value if seed_value != 0 else randi()
 	print("terrain_chunks: seed = ", _seed)
 	_setup_noise()
+	if cycle_enabled and water_enabled:
+		rivers = RiverNet.new()
+		rivers.setup(self, _seed)
 	if attach_floating_objects:
 		var found := _scan_anchors()
 		if found > 0:
@@ -254,6 +269,8 @@ func _ready() -> void:
 	# Fill the area right around the player at once, so you never start in a void; the rest streams in.
 	while _queue.size() > 0 and (_queue.back() - _chunk_of(_focus_position())).length() <= float(always_load_radius) + 0.5:
 		_spawn(_queue.pop_back(), true)
+	if rivers != null:
+		rivers.main_blocking = false                    # from now on the main thread never waits for rivers
 
 
 func _exit_tree() -> void:
@@ -271,6 +288,14 @@ func _process(delta: float) -> void:
 		_timer = update_interval
 		if _chunk_update_needed():
 			_update_chunks()
+	if rivers != null:
+		_river_timer -= delta
+		if _river_timer <= 0.0:
+			_river_timer = 0.5
+			var fp := _focus_position()
+			for ox in [-250.0, 0.0, 250.0]:
+				for oz in [-250.0, 0.0, 250.0]:
+					rivers.prewarm(fp.x + ox, fp.z + oz)
 	_collect_jobs(installs_per_frame)
 	_dispatch_jobs()
 	_build_meshes(meshes_per_frame)
@@ -310,7 +335,7 @@ func _setup_noise() -> void:
 
 
 ## The natural (noise only) ground height, before any ground is raised under floating objects.
-func _natural_height(x: float, z: float) -> float:
+func _base_height(x: float, z: float) -> float:
 	var plains := 0.3 + 0.7 * smoothstep(-0.35, 0.45, _n_plains.get_noise_2d(x, z))   # flat regions and hilly regions
 	var h := _n_hills.get_noise_2d(x, z) * hill_height * plains
 	h += _n_detail.get_noise_2d(x, z) * detail_height
@@ -355,7 +380,20 @@ func _natural_height(x: float, z: float) -> float:
 	if ranges_enabled:
 		h += _range_height(x, z)
 	var flat_w := smoothstep(spawn_flat_radius, spawn_flat_radius * 2.0, sqrt(x * x + z * z))
-	return _carve_water(x, z, h * flat_w)
+	return h * flat_w
+
+
+## The ground with lakes, ponds and the sea cut in, but no rivers (the rivers are traced down this).
+func _hydro_height(x: float, z: float) -> float:
+	return _carve_water(x, z, _base_height(x, z))
+
+
+## The natural (noise only) ground height, with all the water cut in.
+func _natural_height(x: float, z: float) -> float:
+	var h := _hydro_height(x, z)
+	if cycle_enabled and water_enabled and rivers != null:
+		h = rivers.carve(x, z, h)
+	return h
 
 
 # -------------------------
@@ -450,15 +488,55 @@ func _carve_water(x: float, z: float, h: float) -> float:
 	return out
 
 
+## The height of the water surface at a spot (a river, a pond or the lake / sea), or -1e9 where there is no water.
+func water_level_at(x: float, z: float) -> float:
+	if not water_enabled:
+		return -1e9
+	var h := height_at(x, z)
+	if cycle_enabled and rivers != null:
+		var s := rivers.surface_at(x, z)
+		if not is_nan(s) and h < s + water_rise - 0.02:
+			return s + water_rise
+	if h < water_level + water_rise - 0.02:
+		return water_level + water_rise
+	return -1e9
+
+
 ## How deep the water is at a spot (0 = dry land).
 func water_depth_at(x: float, z: float) -> float:
-	if not water_enabled:
+	var l := water_level_at(x, z)
+	if l < -1e8:
 		return 0.0
-	return maxf(water_level - height_at(x, z), 0.0)
+	return maxf(l - height_at(x, z), 0.0)
 
 
 func is_water_at(x: float, z: float) -> bool:
-	return water_enabled and height_at(x, z) < water_level - 0.05
+	return water_depth_at(x, z) > 0.05
+
+
+## True in or right beside water (a river, a pond, the shore of a lake): trees and the like should not go here.
+func is_wet_at(x: float, z: float, margin: float = 1.5) -> bool:
+	if not water_enabled:
+		return false
+	if height_at(x, z) < water_level + 0.7:
+		return true
+	if cycle_enabled and rivers != null:
+		return not is_nan(rivers.surface_at(x, z, margin))
+	return false
+
+
+## Which way a river flows here: (dir x, dir z, speed m/s), zero when not in a river.
+func river_flow_at(x: float, z: float) -> Vector3:
+	if cycle_enabled and water_enabled and rivers != null:
+		return rivers.flow_at(x, z)
+	return Vector3.ZERO
+
+
+## [rivers, ponds] near a spot, for drawing them (water.gd).
+func rivers_near(x: float, z: float, radius: float) -> Array:
+	if cycle_enabled and water_enabled and rivers != null:
+		return rivers.near(x, z, radius)
+	return [[], []]
 
 
 ## A mountain RANGE: a long winding ridge (the line where a slow noise crosses zero), highest along its spine, with peaks and
@@ -758,6 +836,11 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 	if water_enabled and sand_amount > 0.0:
 		var sand_w := (1.0 - smoothstep(water_level + 0.3, water_level + 1.9, h)) * sand_amount
 		col = col.lerp(sand_color.darkened(0.25 * smoothstep(water_level + 0.2, water_level - 1.0, h)), sand_w)
+	if cycle_enabled and rivers != null and water_enabled:
+		var rsurf: float = rivers.surface_at(wx, wz, 2.5)
+		if not is_nan(rsurf):
+			var wet := (1.0 - smoothstep(rsurf + 0.2, rsurf + 1.2, h)) * 0.85
+			col = col.lerp(sand_color.darkened(0.3), wet)
 	var rock_w := 1.0 - smoothstep(rock_slope - 0.1, rock_slope + 0.1, ny)           # steep = rock
 	rock_w = maxf(rock_w, smoothstep(rock_height, rock_height + 8.0, h))             # high = rock
 	col = col.lerp(rock_color, rock_w)
@@ -1341,3 +1424,423 @@ func _make_body_node(data: Dictionary, parent: Node3D) -> StaticBody3D:
 	body.add_child(cs)
 	parent.add_child(body)
 	return body
+
+
+# -------------------------
+# THE WATER CYCLE: snowmelt rivers and springs that run downhill into lakes and ponds
+# -------------------------
+## Every river starts at a spring (on hills and plains) or as snowmelt on a big mountain, runs down the steepest way, and ends in a
+## lake or the sea, or in a pond of its own where the ground has no lower way out. Where the ground drops away in a cliff the
+## river falls over it (a waterfall). Rivers are worked out once per 600 m cell, remembered, and cut into the ground heights.
+class RiverNet extends RefCounted:
+	const S := 12                                       # floats per segment: ax az bx bz bed_a bed_b hw_a hw_b surf_a surf_b river_id steep
+	const HC := 64.0                                    # size of the lookup squares (metres)
+	var T: Node
+	var sd := 0
+	var wl := -3.0
+	var cell := 600.0
+	var step := 16.0
+	var max_steps := 150
+	var reg := 5
+	var spawn_clear := 110.0
+	var snow_h := 40.0
+	var spring_min_h := 3.0
+	var spring_chance := 0.5
+	var width_scale := 1.0
+	var main_tid := 0
+	var main_blocking := true                           # until the world has started, the main thread waits for rivers instead of skipping them
+	var mtx := Mutex.new()
+	var done_cells := {}
+	var done_regions := {}
+	var queued := {}
+	var seg := PackedFloat32Array()
+	var shash := {}
+	var rivers: Array = []
+	var ponds: Array = []
+	var phash := {}
+	var noise := FastNoiseLite.new()
+
+
+	func setup(t: Node, seed_v: int) -> void:
+		T = t
+		sd = seed_v
+		wl = float(t.get("water_level"))
+		cell = float(t.get("cycle_cell_size"))
+		max_steps = int(t.get("cycle_max_length")) / int(step)
+		snow_h = float(t.get("cycle_snow_source_height"))
+		spring_chance = float(t.get("cycle_spring_chance"))
+		spring_min_h = float(t.get("cycle_spring_min_height"))
+		width_scale = float(t.get("cycle_river_width"))
+		spawn_clear = float(t.get("spawn_flat_radius")) * 2.5 + 10.0
+		reg = int(ceil(float(max_steps) * step / cell)) + 1
+		main_tid = OS.get_thread_caller_id()
+		noise.seed = seed_v + 4242
+		noise.frequency = 1.0 / 260.0
+		noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+
+
+	func _hk(cx: int, cz: int) -> int:
+		return (cx << 32) ^ (cz & 0xFFFFFFFF)
+
+
+	func _hh(p: Vector2) -> float:
+		return float(T.call("_hydro_height", p.x, p.y))
+
+
+	# ---- building the rivers ----
+	func _ensure_region_locked(x: float, z: float) -> void:
+		var rc := Vector2i(floori(x / cell), floori(z / cell))
+		if done_regions.has(rc):
+			return
+		for i in range(rc.x - reg, rc.x + reg + 1):
+			for j in range(rc.y - reg, rc.y + reg + 1):
+				var c := Vector2i(i, j)
+				if not done_cells.has(c):
+					done_cells[c] = true
+					_make_source(c)
+		done_regions[rc] = true
+
+
+	func _make_source(c: Vector2i) -> void:
+		var ox := float(c.x) * cell
+		var oz := float(c.y) * cell
+		var n := 8
+		var best_h := -1e9
+		var bp := Vector2.ZERO
+		for i in n:
+			for j in n:
+				var p := Vector2(ox + (float(i) + 0.5) * cell / float(n), oz + (float(j) + 0.5) * cell / float(n))
+				var h := _hh(p)
+				if h > best_h:
+					best_h = h
+					bp = p
+		if best_h < wl + 2.5 or bp.length() < spawn_clear:
+			return
+		var roll := float(T.call("_hfrac", sd + 301, c.x, c.y))
+		var kind := 1                                    # 1 = spring, 0 = snowmelt
+		if best_h >= snow_h:
+			kind = 0
+			if roll > 0.9:
+				return
+		else:
+			if best_h < spring_min_h or roll > spring_chance:
+				return
+		var start_h := best_h * 0.72 if kind == 0 else best_h - 0.6
+		var tr := _trace(bp, start_h)
+		if tr["pts"].size() < 6:
+			return
+		_build(tr, kind, c)
+
+
+	func _trace(p0: Vector2, rec_below: float) -> Dictionary:
+		var pts := PackedVector2Array()
+		var gh := PackedFloat32Array()
+		var p := p0
+		var dir := Vector2.ZERO
+		var hmin := 1e9
+		var stuck := 0
+		var reached := false
+		var recording := false
+		for i in max_steps + 60:
+			if p.length() < spawn_clear:
+				break
+			var h := _hh(p)
+			if not recording and h <= rec_below:
+				recording = true
+			if recording:
+				pts.append(p)
+				gh.append(h)
+				if h < wl + 0.5:
+					reached = true
+					break
+				if pts.size() >= max_steps:
+					break
+				if h < hmin - 0.04:
+					hmin = h
+					stuck = 0
+				else:
+					stuck += 1
+					if stuck > 24:
+						break
+			elif h < wl + 0.5:
+				break
+			var e := 9.0
+			var g := Vector2(_hh(p + Vector2(e, 0.0)) - _hh(p - Vector2(e, 0.0)), _hh(p + Vector2(0.0, e)) - _hh(p - Vector2(0.0, e)))
+			var want := dir
+			if g.length() > 0.02:
+				want = -g.normalized()
+			elif want == Vector2.ZERO:
+				want = Vector2.from_angle(float(T.call("_hfrac", sd + 302, int(p0.x), int(p0.y))) * TAU)
+			want = want.rotated(noise.get_noise_2d(p.x, p.y) * 0.6)
+			dir = (dir * 0.55 + want * 0.45).normalized() if dir != Vector2.ZERO else want
+			p += dir * step
+		return {"pts": pts, "gh": gh, "reached": reached}
+
+
+	func _build(tr: Dictionary, kind: int, c: Vector2i) -> void:
+		var pts: PackedVector2Array = tr["pts"]
+		var gh: PackedFloat32Array = tr["gh"]
+		var reached: bool = tr["reached"]
+		var n := pts.size()
+		var r1 := float(T.call("_hfrac", sd + 303, c.x, c.y))
+		var hw0 := (0.9 if kind == 1 else 1.4) * width_scale
+		var hw1 := lerpf(3.4, 5.6, r1) * width_scale
+		var xs := PackedFloat32Array()
+		var zs := PackedFloat32Array()
+		var beds := PackedFloat32Array()
+		var surfs := PackedFloat32Array()
+		var hws := PackedFloat32Array()
+		var steeps := PackedFloat32Array()
+		var prev_bed := 1e9
+		var prev_surf := 1e9
+		var cut := false
+		for i in n:
+			var f := float(i) / float(maxi(n - 1, 1))
+			var wd := lerpf(0.6, 1.6, pow(f, 0.7))
+			var depth := wd + 0.8
+			var bed := minf(prev_bed - 0.01, gh[i] - depth)
+			var surf := maxf(bed + wd, wl)
+			surf = minf(surf, prev_surf)
+			bed = surf - wd
+			if gh[i] - bed > 11.0 and i > 2:
+				cut = true
+				break
+			prev_bed = bed
+			prev_surf = surf
+			xs.append(pts[i].x)
+			zs.append(pts[i].y)
+			beds.append(bed)
+			surfs.append(surf)
+			hws.append(lerpf(hw0, hw1, pow(f, 0.6)))
+		n = xs.size()
+		if n < 5:
+			return
+		var falls: Array = []
+		for i in n:
+			var sl := 0.0
+			if i < n - 1:
+				var drop := surfs[i] - surfs[i + 1]
+				sl = drop / step
+				if drop >= 2.2:
+					falls.append(Vector4((xs[i] + xs[i + 1]) * 0.5, surfs[i + 1], (zs[i] + zs[i + 1]) * 0.5, drop))
+			steeps.append(smoothstep(0.22, 0.7, sl))
+		var id := rivers.size()
+		var minx := 1e9
+		var maxx := -1e9
+		var minz := 1e9
+		var maxz := -1e9
+		for i in n:
+			minx = minf(minx, xs[i])
+			maxx = maxf(maxx, xs[i])
+			minz = minf(minz, zs[i])
+			maxz = maxf(maxz, zs[i])
+		for i in n - 1:
+			var o := seg.size()
+			seg.resize(o + S)
+			seg[o] = xs[i]
+			seg[o + 1] = zs[i]
+			seg[o + 2] = xs[i + 1]
+			seg[o + 3] = zs[i + 1]
+			seg[o + 4] = beds[i]
+			seg[o + 5] = beds[i + 1]
+			seg[o + 6] = hws[i]
+			seg[o + 7] = hws[i + 1]
+			seg[o + 8] = surfs[i]
+			seg[o + 9] = surfs[i + 1]
+			seg[o + 10] = float(id)
+			seg[o + 11] = steeps[i]
+			var reach := maxf(hws[i], hws[i + 1]) * 1.9 + 5.0
+			_hash_box(shash, o / S, minf(xs[i], xs[i + 1]) - reach, maxf(xs[i], xs[i + 1]) + reach, minf(zs[i], zs[i + 1]) - reach, maxf(zs[i], zs[i + 1]) + reach)
+		rivers.append({"id": id, "kind": kind, "x": xs, "z": zs, "bed": beds, "surf": surfs, "hw": hws, "steep": steeps, "falls": falls,
+			"minx": minx - 20.0, "maxx": maxx + 20.0, "minz": minz - 20.0, "maxz": maxz + 20.0})
+		if kind == 1:
+			_add_pond(xs[0], zs[0], 2.4, surfs[0] + 0.05, 0.9, 3.0, 1)
+		if not reached:
+			var rr := lerpf(9.0, 17.0, r1)
+			_add_pond(xs[n - 1], zs[n - 1], rr, surfs[n - 1], 3.0, 8.0, 0)
+
+
+	func _hash_box(dict: Dictionary, id: int, x0: float, x1: float, z0: float, z1: float) -> void:
+		for i in range(floori(x0 / HC), floori(x1 / HC) + 1):
+			for j in range(floori(z0 / HC), floori(z1 / HC) + 1):
+				var k := _hk(i, j)
+				if dict.has(k):
+					var arr: PackedInt32Array = dict[k]
+					arr.append(id)
+					dict[k] = arr
+				else:
+					dict[k] = PackedInt32Array([id])
+
+
+	func _add_pond(x: float, z: float, r: float, level: float, depth: float, ring: float, kind: int) -> void:
+		var id := ponds.size()
+		ponds.append({"x": x, "z": z, "r": r, "level": level, "depth": depth, "ring": ring, "kind": kind})
+		_hash_box(phash, id, x - r - ring, x + r + ring, z - r - ring, z + r + ring)
+
+
+	# ---- using them ----
+	## Takes the lock for a query. Returns false if this is the main thread and the rivers for the spot are not ready (it never waits).
+	func _enter(x: float, z: float) -> bool:
+		var main := OS.get_thread_caller_id() == main_tid
+		if main and not main_blocking:
+			if not mtx.try_lock():
+				return false
+			var rc := Vector2i(floori(x / cell), floori(z / cell))
+			if not done_regions.has(rc):
+				mtx.unlock()
+				prewarm(x, z)
+				return false
+			return true
+		mtx.lock()
+		_ensure_region_locked(x, z)
+		return true
+
+
+	## Starts working out the rivers around a spot in the background, so nothing waits for them later.
+	func prewarm(x: float, z: float) -> void:
+		var rc := Vector2i(floori(x / cell), floori(z / cell))
+		if not mtx.try_lock():
+			return
+		var need := not done_regions.has(rc) and not queued.has(rc)
+		if need:
+			queued[rc] = true
+		mtx.unlock()
+		if need:
+			WorkerThreadPool.add_task(_prewarm_task.bind(x, z))
+
+
+	func _prewarm_task(x: float, z: float) -> void:
+		mtx.lock()
+		_ensure_region_locked(x, z)
+		mtx.unlock()
+
+
+	## Lowers the ground h at (x, z) to make river channels and ponds.
+	func carve(x: float, z: float, h: float) -> float:
+		if not _enter(x, z):
+			return h
+		var out := h
+		var key := _hk(floori(x / HC), floori(z / HC))
+		var ids = shash.get(key)
+		if ids != null:
+			for id in ids:
+				var o: int = id * S
+				var r := _seg_near(o, x, z)
+				if r.x < 0.0:
+					continue
+				var t := r.y
+				var d := r.x
+				var hw := lerpf(seg[o + 6], seg[o + 7], t)
+				var bed := lerpf(seg[o + 4], seg[o + 5], t)
+				var surf := lerpf(seg[o + 8], seg[o + 9], t)
+				var tgt := 0.0
+				if d < hw:
+					var q := d / hw
+					tgt = bed + (surf - bed) * q * q
+				else:
+					var m := smoothstep(0.0, 1.0, (d - hw) / (hw * 0.9 + 4.0))
+					tgt = lerpf(surf, h, m)
+				if tgt < out:
+					out = tgt
+		var pids = phash.get(key)
+		if pids != null:
+			for id in pids:
+				var pd: Dictionary = ponds[id]
+				var d2 := Vector2(x - float(pd["x"]), z - float(pd["z"])).length()
+				var r2: float = pd["r"]
+				var ring: float = pd["ring"]
+				var lv: float = pd["level"]
+				if d2 >= r2 + ring:
+					continue
+				if d2 < r2:
+					var bowl := lv - float(pd["depth"]) * (1.0 - smoothstep(r2 * 0.5, r2, d2))
+					out = minf(out, bowl)
+				else:
+					var mk := 1.0 - smoothstep(1.0, ring, d2 - r2)
+					out = lerpf(out, lv + 0.45, mk)
+		mtx.unlock()
+		return out
+
+
+	## [lateral distance, t along the segment] for the segment starting at float offset o, or (-1, 0) if the point is too far from it.
+	func _seg_near(o: int, x: float, z: float) -> Vector2:
+		var ax := seg[o]
+		var az := seg[o + 1]
+		var abx := seg[o + 2] - ax
+		var abz := seg[o + 3] - az
+		var l2 := abx * abx + abz * abz
+		var t := clampf(((x - ax) * abx + (z - az) * abz) / maxf(l2, 0.0001), 0.0, 1.0)
+		var dx := x - (ax + abx * t)
+		var dz := z - (az + abz * t)
+		var d := sqrt(dx * dx + dz * dz)
+		var hw := lerpf(seg[o + 6], seg[o + 7], t)
+		if d > hw * 1.9 + 4.0:
+			return Vector2(-1.0, 0.0)
+		return Vector2(d, t)
+
+
+	## The height of the river or pond water at (x, z), or NAN if the spot is not in the water of one (grow widens the edge).
+	func surface_at(x: float, z: float, grow: float = 0.0) -> float:
+		if not _enter(x, z):
+			return NAN
+		var res := NAN
+		var key := _hk(floori(x / HC), floori(z / HC))
+		var ids = shash.get(key)
+		if ids != null:
+			for id in ids:
+				var o: int = id * S
+				var r := _seg_near(o, x, z)
+				if r.x < 0.0:
+					continue
+				var hw := lerpf(seg[o + 6], seg[o + 7], r.y)
+				if r.x <= hw + grow:
+					res = lerpf(seg[o + 8], seg[o + 9], r.y)
+					break
+		if is_nan(res):
+			var pids = phash.get(key)
+			if pids != null:
+				for id in pids:
+					var pd: Dictionary = ponds[id]
+					if Vector2(x - float(pd["x"]), z - float(pd["z"])).length() <= float(pd["r"]) + grow:
+						res = float(pd["level"])
+						break
+		mtx.unlock()
+		return res
+
+
+	## The way the river is flowing at (x, z) as (dir x, dir z, speed in m/s), or zeros when not in a river.
+	func flow_at(x: float, z: float) -> Vector3:
+		if not _enter(x, z):
+			return Vector3.ZERO
+		var res := Vector3.ZERO
+		var key := _hk(floori(x / HC), floori(z / HC))
+		var ids = shash.get(key)
+		if ids != null:
+			for id in ids:
+				var o: int = id * S
+				var r := _seg_near(o, x, z)
+				if r.x < 0.0:
+					continue
+				var hw := lerpf(seg[o + 6], seg[o + 7], r.y)
+				if r.x <= hw:
+					var dv := Vector2(seg[o + 2] - seg[o], seg[o + 3] - seg[o + 1]).normalized()
+					res = Vector3(dv.x, dv.y, 0.7 + seg[o + 11] * 3.5)
+					break
+		mtx.unlock()
+		return res
+
+
+	## Rivers and ponds whose area comes within radius of (x, z): [rivers, ponds] (the dictionaries are never changed once made).
+	func near(x: float, z: float, radius: float) -> Array:
+		if not _enter(x, z):
+			return [[], []]
+		var rs: Array = []
+		for rv in rivers:
+			if x > float(rv["minx"]) - radius and x < float(rv["maxx"]) + radius and z > float(rv["minz"]) - radius and z < float(rv["maxz"]) + radius:
+				rs.append(rv)
+		var ps: Array = []
+		for pd in ponds:
+			if absf(x - float(pd["x"])) < radius + 40.0 and absf(z - float(pd["z"])) < radius + 40.0:
+				ps.append(pd)
+		mtx.unlock()
+		return [rs, ps]
