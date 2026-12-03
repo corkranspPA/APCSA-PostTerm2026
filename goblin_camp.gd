@@ -1,0 +1,616 @@
+extends Node3D
+## Goblin encampments around the world.
+## Attach this to a plain Node3D in your main scene (one per game). It asks the terrain where the camp clearings are (the ground
+## is flattened there by ground_chunks.gd), and builds each camp only while you are within build_distance: a straw-covered
+## ground, a campfire, tents, a chest (with room for loot later), wooden walls with gates, and a group of goblins who guard it.
+## Walk away and the whole camp is removed again; come back and it is rebuilt. Goblins that you killed stay dead for a while.
+##
+## Models: tent.glb, chest.glb and straw_ground.glb in the project folder are used automatically. For the campfire and the
+## wooden walls, drop your models in the slots below or name them campfire.glb / wooden_wall.glb in the project folder; if
+## there are none, a simple campfire and a log palisade are built in code.
+
+@export var terrain: Node                              # the ground_chunks node (leave empty to find it)
+@export var player: Node3D                             # leave empty to use the node in group "player"
+@export var enemy_scene: PackedScene                   # the goblin; leave empty to copy the enemy that is in the scene
+@export_group("Models")
+@export var tent_scene: PackedScene
+@export var chest_scene: PackedScene
+@export var straw_scene: PackedScene
+@export var campfire_scene: PackedScene
+@export var wall_scene: PackedScene
+@export_group("Distances")
+@export var build_distance := 320.0                    # a camp (and its goblins) exists only while you are this close
+@export var remove_distance := 400.0                   # ...and is removed again once you are further than this
+@export_group("Camp look")
+@export var tent_scale := 1.3
+@export var chest_scale := 1.0
+@export var straw_scale := 1.0                         # the straw tile is about 11 m wide; camps tile it 2x2 or 3x3
+@export var wall_height := 3.2
+@export var wall_panel_length := 4.5
+@export var campfire_light := true
+@export_group("Goblins")
+@export var goblins_small := Vector2i(2, 3)            # goblins in a small / medium / large camp (min, max)
+@export var goblins_medium := Vector2i(4, 5)
+@export var goblins_large := Vector2i(6, 7)
+@export var leash := 70.0                              # a goblin that chases you this far from its camp gives up and goes home
+@export var camp_respawn_time := 600.0                 # seconds before a goblin you killed is back at its camp
+
+const _TENT_PATHS := ["res://tent.glb"]
+const _CHEST_PATHS := ["res://chest.glb"]
+const _STRAW_PATHS := ["res://straw_ground.glb"]
+const _FIRE_PATHS := ["res://campfire.glb", "res://camp_fire.glb", "res://campfire.tscn", "res://fire_pit.glb"]
+const _WALL_PATHS := ["res://wooden_wall.glb", "res://wooden_walls.glb", "res://wall.glb", "res://palisade.glb", "res://wooden_fence.glb", "res://fence.glb"]
+
+var _tent: PackedScene
+var _chest: PackedScene
+var _straw: PackedScene
+var _fire: PackedScene
+var _wall: PackedScene
+var _enemy: PackedScene
+var _enemy_node: Node3D
+var _active := {}                                      # camp key -> {root, goblins, lights, site}
+var _dead := {}                                        # camp key -> {goblin index: time it comes back}
+var _timer := 0.5
+var _t := 0.0
+var _glow_tex: GradientTexture2D
+var _fx_ramp_fire: GradientTexture1D
+var _fx_ramp_smoke: GradientTexture1D
+var _bark: StandardMaterial3D
+var _fire_mat: StandardMaterial3D
+var _smoke_mat: StandardMaterial3D
+var _stone_mat: StandardMaterial3D
+var _log_mesh: ArrayMesh
+var _rail_mesh: BoxMesh
+
+
+func _ready() -> void:
+	_tent = _pick(tent_scene, _TENT_PATHS)
+	_chest = _pick(chest_scene, _CHEST_PATHS)
+	_straw = _pick(straw_scene, _STRAW_PATHS)
+	_fire = _pick(campfire_scene, _FIRE_PATHS)
+	_wall = _pick(wall_scene, _WALL_PATHS)
+	_make_resources()
+	_resolve_enemy.call_deferred()
+
+
+func _pick(slot: PackedScene, paths: Array) -> PackedScene:
+	if slot != null:
+		return slot
+	for p in paths:
+		if ResourceLoader.exists(p):
+			return load(p) as PackedScene
+	return null
+
+
+func _resolve_enemy() -> void:
+	if enemy_scene != null:
+		_enemy = enemy_scene
+		return
+	var e := get_tree().get_first_node_in_group("enemy")
+	if e == null:
+		push_warning("goblin_camps: no enemy_scene set and no enemy in the scene to copy; camps will have no goblins")
+		return
+	if e.scene_file_path != "":
+		_enemy = load(e.scene_file_path) as PackedScene
+	else:
+		_enemy_node = e.duplicate() as Node3D
+
+
+func _process(delta: float) -> void:
+	_t += delta
+	for k in _active:
+		var d: Dictionary = _active[k]
+		for li in d["lights"]:
+			var l: OmniLight3D = li
+			if is_instance_valid(l):
+				l.light_energy = 2.2 * (0.82 + 0.1 * sin(_t * 13.1 + l.position.x) + 0.08 * sin(_t * 7.3 + 1.7) + 0.06 * sin(_t * 23.0))
+	_timer -= delta
+	if _timer > 0.0:
+		return
+	_timer = 0.6
+	if terrain == null:
+		for n in get_tree().root.find_children("*", "Node", true, false):
+			if n.has_method("camp_sites_near"):
+				terrain = n
+				break
+		if terrain == null:
+			return
+	if player == null or not is_instance_valid(player):
+		player = get_tree().get_first_node_in_group("player") as Node3D
+		if player == null:
+			return
+	var pp := player.global_position
+	_track_deaths()
+	for st in terrain.call("camp_sites_near", pp.x, pp.z, build_distance):
+		var site: PackedFloat32Array = st
+		var key := Vector2i(int(site[0]), int(site[1]))
+		if _active.has(key):
+			continue
+		if Vector2(site[0] - pp.x, site[1] - pp.z).length() > build_distance:
+			continue
+		if not _ground_ready(site):
+			continue
+		_build(key, site)
+	for key in _active.keys():
+		var s: PackedFloat32Array = (_active[key] as Dictionary)["site"]
+		if Vector2(s[0] - pp.x, s[1] - pp.z).length() > remove_distance:
+			_remove(key)
+
+
+## True once the real ground under the camp exists (so nothing is built hanging in the air or falls through).
+func _ground_ready(site: PackedFloat32Array) -> bool:
+	var space := player.get_world_3d().direct_space_state
+	var q := PhysicsRayQueryParameters3D.create(Vector3(site[0], site[2] + 40.0, site[1]), Vector3(site[0], site[2] - 40.0, site[1]))
+	return not space.intersect_ray(q).is_empty()
+
+
+func _track_deaths() -> void:
+	for key in _active:
+		var d: Dictionary = _active[key]
+		var gl: Array = d["goblins"]
+		for i in gl.size():
+			var g = gl[i]
+			if g != null and is_instance_valid(g) and g.get("is_dead") == true:
+				if not _dead.has(key):
+					_dead[key] = {}
+				(_dead[key] as Dictionary)[i] = Time.get_ticks_msec() / 1000.0 + camp_respawn_time
+
+
+func _remove(key: Vector2i) -> void:
+	_track_deaths()
+	var d: Dictionary = _active[key]
+	var root: Node = d["root"]
+	if is_instance_valid(root):
+		root.queue_free()
+	_active.erase(key)
+
+
+# ---------------------------------------------------------------- building a camp
+func _build(key: Vector2i, site: PackedFloat32Array) -> void:
+	var gy := site[2]
+	var radius := site[3]
+	var kind := int(site[4])
+	var yaw := site[5]
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash(key)
+	var root := Node3D.new()
+	root.name = "GoblinCamp_%d_%d" % [key.x, key.y]
+	root.position = Vector3(site[0], gy, site[1])
+	add_child(root)
+	var lights: Array = []
+	var solid: Array = []                              # [local position, clear radius] of things goblins must not stand in
+
+	# ---- straw ground
+	if _straw != null:
+		var probe := _straw.instantiate() as Node3D
+		var ab := _aabb(probe)
+		probe.free()
+		var tile := maxf(maxf(ab.size.x, ab.size.z) * straw_scale, 1.0)
+		var n := clampi(ceili(radius * 2.0 / tile), 2, 7)
+		for i in n:
+			for j in n:
+				var s := _straw.instantiate() as Node3D
+				s.scale = Vector3.ONE * straw_scale
+				s.position = Vector3((float(i) - float(n - 1) * 0.5) * tile, 0.04, (float(j) - float(n - 1) * 0.5) * tile)
+				s.rotation.y = float(rng.randi_range(0, 3)) * PI * 0.5
+				root.add_child(s)
+				_far_cull(s, build_distance * 1.3)
+
+	# ---- campfire in the middle
+	var fire := _make_campfire()
+	root.add_child(fire)
+	if campfire_light:
+		var l := OmniLight3D.new()
+		l.position = Vector3(0, 1.3, 0)
+		l.light_color = Color(1.0, 0.62, 0.28)
+		l.light_energy = 2.2
+		l.omni_range = 18.0
+		l.shadow_enabled = false
+		root.add_child(l)
+		lights.append(l)
+	solid.append([Vector2.ZERO, 2.2])
+
+	# ---- tents in a ring, doors toward the fire
+	var tent_count := 2 if kind == 0 else (3 if kind == 1 else 4)
+	var tent_ring := radius * 0.42
+	var tent_pos: Array = []
+	for i in tent_count:
+		var a := yaw + TAU * (float(i) + rng.randf_range(-0.12, 0.12)) / float(tent_count)
+		var p := Vector2(cos(a), sin(a)) * tent_ring
+		tent_pos.append(p)
+		solid.append([p, 3.6 * tent_scale])
+		if _tent != null:
+			var tn := _tent.instantiate() as Node3D
+			tn.scale = Vector3.ONE * tent_scale
+			tn.position = Vector3(p.x, 0.0, p.y)
+			tn.rotation.y = atan2(-p.x, -p.y)
+			root.add_child(tn)
+			_add_box_collider(tn, _aabb(tn))
+			_far_cull(tn, build_distance * 1.2)
+
+	# ---- chest(s), tucked between tents
+	var chest_count := 2 if kind == 2 else 1
+	for i in chest_count:
+		var a2 := yaw + TAU * (float(i) + 0.5) / float(maxi(tent_count, 1)) + float(i) * PI
+		var cp := Vector2(cos(a2), sin(a2)) * radius * 0.3
+		solid.append([cp, 1.6])
+		if _chest != null:
+			var ch := _chest.instantiate() as Node3D
+			ch.scale = Vector3.ONE * chest_scale
+			ch.position = Vector3(cp.x, 0.0, cp.y)
+			ch.rotation.y = atan2(-cp.x, -cp.y)
+			root.add_child(ch)
+			_hide_vfx(ch)
+			var body := _add_box_collider(ch, _aabb(ch))
+			ch.add_to_group("loot_chest")
+			ch.set_meta("loot", [])                    # put items here later (an Array of whatever your inventory uses)
+			ch.set_meta("opened", false)
+			if body != null:
+				body.set_meta("chest", ch)
+			_far_cull(ch, build_distance * 1.0)
+
+	# ---- wooden walls (a full ring with gates on big camps, broken barricades on small ones)
+	_build_walls(root, rng, radius - 4.5, kind, yaw)
+
+	# ---- the goblins
+	var gcount := _goblin_count(kind, rng)
+	var goblins: Array = []
+	var dead_for: Dictionary = _dead.get(key, {})
+	var now := Time.get_ticks_msec() / 1000.0
+	for i in gcount:
+		goblins.append(null)
+		if dead_for.has(i) and float(dead_for[i]) > now:
+			continue
+		var gp := Vector2.ZERO
+		for attempt in 10:
+			var ang := rng.randf() * TAU
+			var rr := rng.randf_range(2.6, radius * 0.5)
+			gp = Vector2(cos(ang), sin(ang)) * rr
+			var clear := true
+			for sd in solid:
+				if gp.distance_to(sd[0]) < float(sd[1]) + 0.9:
+					clear = false
+					break
+			if clear:
+				break
+		var g := _spawn_goblin()
+		if g == null:
+			continue
+		g.set("auto_respawn", false)
+		g.set("leash_radius", leash)
+		root.add_child(g)
+		var wp := root.to_global(Vector3(gp.x, 0.8, gp.y))
+		g.global_position = wp
+		g.set("home_position", Vector3(wp.x, wp.y - 0.8, wp.z))
+		var look := Vector3(root.global_position.x, wp.y, root.global_position.z)
+		if wp.distance_to(look) > 0.5:
+			g.look_at(look, Vector3.UP)
+		goblins[i] = g
+	_active[key] = {"root": root, "goblins": goblins, "lights": lights, "site": site}
+
+
+func _goblin_count(kind: int, rng: RandomNumberGenerator) -> int:
+	var r := goblins_small if kind == 0 else (goblins_medium if kind == 1 else goblins_large)
+	return rng.randi_range(mini(r.x, r.y), maxi(r.x, r.y))
+
+
+func _spawn_goblin() -> Node3D:
+	if _enemy != null:
+		return _enemy.instantiate() as Node3D
+	if _enemy_node != null:
+		return _enemy_node.duplicate() as Node3D
+	return null
+
+
+# ---------------------------------------------------------------- walls
+func _build_walls(root: Node3D, rng: RandomNumberGenerator, rw: float, kind: int, yaw: float) -> void:
+	var n := maxi(int(TAU * rw / wall_panel_length), 8)
+	var present := PackedByteArray()
+	present.resize(n)
+	present.fill(1)
+	if kind == 0:
+		present.fill(0)
+		for arc in 3:
+			var start := rng.randi_range(0, n - 1)
+			for k in rng.randi_range(3, 5):
+				present[(start + k) % n] = 1
+	elif kind == 1:
+		var gate := rng.randi_range(0, n - 1)
+		for k in 2:
+			present[(gate + k) % n] = 0
+		var broken := (gate + n / 2 + rng.randi_range(-3, 3) + n) % n
+		for k in 2:
+			present[(broken + k) % n] = 0
+	else:
+		var gate2 := rng.randi_range(0, n - 1)
+		for k in 2:
+			present[(gate2 + k) % n] = 0
+			present[(gate2 + n / 2 + k) % n] = 0
+	var plen := TAU * rw / float(n)
+	var log_xf: Array = []
+	var log_col: Array = []
+	var rail_xf: Array = []
+	for i in n:
+		if present[i] == 0:
+			continue
+		var a := yaw + (float(i) + 0.5) * TAU / float(n)
+		var centre := Vector3(cos(a) * rw, 0.0, sin(a) * rw)
+		var th := atan2(-cos(a), -sin(a))
+		var basis := Basis(Vector3.UP, th)
+		var along := basis.x
+		var inward := -Vector3(cos(a), 0.0, sin(a))
+		# collision
+		var body := StaticBody3D.new()
+		var cs := CollisionShape3D.new()
+		var box := BoxShape3D.new()
+		box.size = Vector3(plen, wall_height, 0.5)
+		cs.shape = box
+		body.add_child(cs)
+		body.position = centre + Vector3(0, wall_height * 0.5, 0)
+		body.rotation.y = th
+		root.add_child(body)
+		if _wall != null:
+			var wn := _wall.instantiate() as Node3D
+			var ab := _aabb(wn)
+			var long_x := ab.size.x >= ab.size.z
+			var length := maxf(ab.size.x, ab.size.z)
+			var sc := plen / maxf(length, 0.01)
+			wn.scale = Vector3.ONE * sc
+			var rot := basis if long_x else basis * Basis(Vector3.UP, PI * 0.5)
+			var cen := ab.get_center()
+			wn.transform = Transform3D(rot * Basis.from_scale(Vector3.ONE * sc), centre + rot * (Vector3(-cen.x, -ab.position.y, -cen.z) * sc))
+			root.add_child(wn)
+			_far_cull(wn, build_distance * 1.2)
+		else:
+			var nlogs := int(plen / 0.36) + 1
+			for k in nlogs:
+				var off := (float(k) / float(nlogs - 1) - 0.5) * (plen - 0.3)
+				var h := wall_height * rng.randf_range(0.88, 1.15)
+				var tilt := Basis(Vector3(1, 0, 0), rng.randf_range(-0.04, 0.04)) * Basis(Vector3(0, 0, 1), rng.randf_range(-0.04, 0.04))
+				var b2 := Basis(Vector3.UP, th + rng.randf_range(-0.1, 0.1)) * tilt
+				log_xf.append(Transform3D(b2.scaled(Vector3(1.0, h / 3.2, 1.0)), centre + along * off + Vector3(0, -0.25, 0)))
+				var c := rng.randf_range(0.8, 1.15)
+				log_col.append(Color(c, c * 0.95, c * 0.9))
+			for hh in [0.9, 2.0]:
+				rail_xf.append(Transform3D(basis.scaled(Vector3(plen / 1.0, 1.0, 1.0)), centre + inward * 0.26 + Vector3(0, hh * wall_height / 3.2, 0)))
+	if log_xf.size() > 0:
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.use_colors = true
+		mm.mesh = _log_mesh
+		mm.instance_count = log_xf.size()
+		for i in log_xf.size():
+			mm.set_instance_transform(i, log_xf[i])
+			mm.set_instance_color(i, log_col[i])
+		var mi := MultiMeshInstance3D.new()
+		mi.multimesh = mm
+		mi.visibility_range_end = build_distance * 1.2
+		root.add_child(mi)
+		var mr := MultiMesh.new()
+		mr.transform_format = MultiMesh.TRANSFORM_3D
+		mr.mesh = _rail_mesh
+		mr.instance_count = rail_xf.size()
+		for i in rail_xf.size():
+			mr.set_instance_transform(i, rail_xf[i])
+		var mri := MultiMeshInstance3D.new()
+		mri.multimesh = mr
+		mri.visibility_range_end = build_distance * 1.2
+		root.add_child(mri)
+
+
+# ---------------------------------------------------------------- campfire
+func _make_campfire() -> Node3D:
+	var fire := Node3D.new()
+	if _fire != null:
+		var m := _fire.instantiate() as Node3D
+		var ab := _aabb(m)
+		var sc := 1.4 / maxf(maxf(ab.size.x, ab.size.z), 0.01)         # a campfire model is made about 1.4 m wide
+		m.scale = Vector3.ONE * sc
+		m.position = Vector3(-ab.get_center().x * sc, -ab.position.y * sc, -ab.get_center().z * sc)
+		fire.add_child(m)
+	else:
+		for i in 9:
+			var a := TAU * float(i) / 9.0
+			var st := MeshInstance3D.new()
+			var sm := SphereMesh.new()
+			sm.radius = 0.2
+			sm.height = 0.3
+			sm.radial_segments = 8
+			sm.rings = 4
+			st.mesh = sm
+			st.material_override = _stone_mat
+			st.position = Vector3(cos(a) * 0.75, 0.1, sin(a) * 0.75)
+			st.scale = Vector3(1.0 + 0.3 * sin(a * 3.0), 0.8, 0.9)
+			fire.add_child(st)
+		for i in 4:
+			var lg := MeshInstance3D.new()
+			var cm := CylinderMesh.new()
+			cm.top_radius = 0.09
+			cm.bottom_radius = 0.1
+			cm.height = 1.1
+			cm.radial_segments = 6
+			lg.mesh = cm
+			lg.material_override = _bark
+			var a2 := TAU * float(i) / 4.0 + 0.4
+			lg.position = Vector3(cos(a2) * 0.18, 0.2, sin(a2) * 0.18)
+			lg.rotation = Vector3(0.0, -a2, deg_to_rad(72.0))
+			fire.add_child(lg)
+		var ash := MeshInstance3D.new()
+		var dm := CylinderMesh.new()
+		dm.top_radius = 0.6
+		dm.bottom_radius = 0.65
+		dm.height = 0.05
+		ash.mesh = dm
+		var am := StandardMaterial3D.new()
+		am.albedo_color = Color(0.05, 0.04, 0.035)
+		am.roughness = 1.0
+		ash.material_override = am
+		ash.position = Vector3(0, 0.03, 0)
+		fire.add_child(ash)
+	fire.add_child(_particles(28, 0.95, Vector3(0, 0.25, 0), 0.28, Vector3(0, 1, 0), 18.0, 0.7, 1.5, Vector3(0, 1.4, 0), 0.7, 1.4, _fx_ramp_fire, _fire_mat, 1.0))
+	fire.add_child(_particles(12, 3.6, Vector3(0, 0.9, 0), 0.25, Vector3(0, 1, 0), 14.0, 0.8, 1.4, Vector3(0.25, 0.3, 0.1), 1.2, 2.6, _fx_ramp_smoke, _smoke_mat, 1.6))
+	fire.add_child(_particles(7, 1.7, Vector3(0, 0.5, 0), 0.2, Vector3(0, 1, 0), 40.0, 1.2, 2.6, Vector3(0, -0.8, 0), 0.07, 0.14, _fx_ramp_fire, _fire_mat, 0.2))
+	return fire
+
+
+func _particles(amount: int, life: float, pos: Vector3, rad: float, dir: Vector3, spread: float, vmin: float, vmax: float, grav: Vector3, smin: float, smax: float, ramp: GradientTexture1D, mat: StandardMaterial3D, quad: float) -> GPUParticles3D:
+	var p := GPUParticles3D.new()
+	p.amount = amount
+	p.lifetime = life
+	p.position = pos
+	p.local_coords = false
+	p.visibility_aabb = AABB(Vector3(-6, -2, -6), Vector3(12, 14, 12))
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var pm := ParticleProcessMaterial.new()
+	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+	pm.emission_sphere_radius = rad
+	pm.direction = dir
+	pm.spread = spread
+	pm.initial_velocity_min = vmin
+	pm.initial_velocity_max = vmax
+	pm.gravity = grav
+	pm.scale_min = smin
+	pm.scale_max = smax
+	pm.color_ramp = ramp
+	p.process_material = pm
+	var qm := QuadMesh.new()
+	qm.size = Vector2(quad, quad)
+	qm.material = mat
+	p.draw_pass_1 = qm
+	return p
+
+
+func _make_resources() -> void:
+	var g := Gradient.new()
+	g.colors = PackedColorArray([Color(1, 1, 1, 1), Color(1, 1, 1, 0)])
+	_glow_tex = GradientTexture2D.new()
+	_glow_tex.gradient = g
+	_glow_tex.fill = GradientTexture2D.FILL_RADIAL
+	_glow_tex.fill_from = Vector2(0.5, 0.5)
+	_glow_tex.fill_to = Vector2(1.0, 0.5)
+	_glow_tex.width = 64
+	_glow_tex.height = 64
+	var fr := Gradient.new()
+	fr.colors = PackedColorArray([Color(1.0, 0.9, 0.45, 0.0), Color(1.0, 0.7, 0.25, 0.95), Color(1.0, 0.3, 0.05, 0.7), Color(0.3, 0.05, 0.0, 0.0)])
+	fr.offsets = PackedFloat32Array([0.0, 0.2, 0.65, 1.0])
+	_fx_ramp_fire = GradientTexture1D.new()
+	_fx_ramp_fire.gradient = fr
+	var sr := Gradient.new()
+	sr.colors = PackedColorArray([Color(0.3, 0.3, 0.3, 0.0), Color(0.35, 0.35, 0.35, 0.32), Color(0.5, 0.5, 0.5, 0.0)])
+	sr.offsets = PackedFloat32Array([0.0, 0.25, 1.0])
+	_fx_ramp_smoke = GradientTexture1D.new()
+	_fx_ramp_smoke.gradient = sr
+	_fire_mat = StandardMaterial3D.new()
+	_fire_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_fire_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_fire_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_fire_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	_fire_mat.vertex_color_use_as_albedo = true
+	_fire_mat.albedo_texture = _glow_tex
+	_fire_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_smoke_mat = StandardMaterial3D.new()
+	_smoke_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_smoke_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_smoke_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	_smoke_mat.vertex_color_use_as_albedo = true
+	_smoke_mat.albedo_texture = _glow_tex
+	_smoke_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_bark = StandardMaterial3D.new()
+	_bark.albedo_color = Color(0.36, 0.25, 0.15)
+	_bark.roughness = 1.0
+	_bark.vertex_color_use_as_albedo = true
+	_stone_mat = StandardMaterial3D.new()
+	_stone_mat.albedo_color = Color(0.32, 0.31, 0.3)
+	_stone_mat.roughness = 1.0
+	# one palisade log: a rough cylinder with a sharpened point
+	_log_mesh = ArrayMesh.new()
+	var cyl := CylinderMesh.new()
+	cyl.top_radius = 0.19
+	cyl.bottom_radius = 0.21
+	cyl.height = 3.0
+	cyl.radial_segments = 7
+	cyl.rings = 1
+	cyl.cap_top = false
+	cyl.cap_bottom = false
+	var ca := cyl.get_mesh_arrays()
+	var cv: PackedVector3Array = ca[Mesh.ARRAY_VERTEX]
+	for i in cv.size():
+		cv[i] += Vector3(0, 1.5, 0)
+	ca[Mesh.ARRAY_VERTEX] = cv
+	_log_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, ca)
+	var cone := CylinderMesh.new()
+	cone.top_radius = 0.0
+	cone.bottom_radius = 0.19
+	cone.height = 0.5
+	cone.radial_segments = 7
+	cone.rings = 1
+	cone.cap_bottom = false
+	var ka := cone.get_mesh_arrays()
+	var kv: PackedVector3Array = ka[Mesh.ARRAY_VERTEX]
+	for i in kv.size():
+		kv[i] += Vector3(0, 3.25, 0)
+	ka[Mesh.ARRAY_VERTEX] = kv
+	_log_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, ka)
+	_log_mesh.surface_set_material(0, _bark)
+	_log_mesh.surface_set_material(1, _bark)
+	_rail_mesh = BoxMesh.new()
+	_rail_mesh.size = Vector3(1.0, 0.14, 0.12)
+	_rail_mesh.material = _bark
+
+
+# ---------------------------------------------------------------- helpers
+func _aabb(n: Node) -> AABB:
+	var found := false
+	var res := AABB()
+	var stack: Array = [[n, Transform3D.IDENTITY]]
+	while stack.size() > 0:
+		var it: Array = stack.pop_back()
+		var node: Node = it[0]
+		var xf: Transform3D = it[1]
+		if node is Node3D and node != n:
+			xf = xf * (node as Node3D).transform
+		if node is MeshInstance3D and (node as MeshInstance3D).mesh != null and (node as Node3D).visible:
+			var bb: AABB = xf * (node as MeshInstance3D).mesh.get_aabb()
+			if found:
+				res = res.merge(bb)
+			else:
+				res = bb
+				found = true
+		for c in node.get_children():
+			stack.append([c, xf])
+	return res
+
+
+func _add_box_collider(model: Node3D, ab: AABB) -> StaticBody3D:
+	if ab.size == Vector3.ZERO:
+		return null
+	var body := StaticBody3D.new()
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = ab.size
+	cs.shape = box
+	cs.position = ab.get_center()
+	body.add_child(cs)
+	model.add_child(body)
+	return body
+
+
+func _far_cull(n: Node, dist: float) -> void:
+	var stack: Array = [n]
+	while stack.size() > 0:
+		var node: Node = stack.pop_back()
+		if node is GeometryInstance3D:
+			(node as GeometryInstance3D).visibility_range_end = dist
+		for c in node.get_children():
+			stack.append(c)
+
+
+## The chest's model includes a white "magic mist" box that is not meant to be seen; hide it.
+func _hide_vfx(n: Node) -> void:
+	var stack: Array = [n]
+	while stack.size() > 0:
+		var node: Node = stack.pop_back()
+		if node is Node3D and node.name.to_lower().begins_with("vfx"):
+			(node as Node3D).visible = false
+		for c in node.get_children():
+			stack.append(c)

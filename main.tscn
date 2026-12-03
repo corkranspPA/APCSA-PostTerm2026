@@ -19,6 +19,7 @@
 [ext_resource type="Script" uid="uid://tapxqp2j6n0g" path="res://performance.gd" id="18_074og"]
 [ext_resource type="Script" uid="uid://uy4r4djt2f2v" path="res://water.gd" id="19_82xsv"]
 [ext_resource type="Script" uid="uid://cc3lmy6dqh8qg" path="res://infinite_terrain.gd" id="19_cegan"]
+[ext_resource type="Script" uid="uid://cd4jwa01fg3m7" path="res://goblin_camp.gd" id="20_82xsv"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0xm2m"]
 
@@ -59,7 +60,7 @@ material = SubResource("StandardMaterial3D_vivmo")
 
 [sub_resource type="BoxShape3D" id="BoxShape3D_5vw27"]
 
-[node name="Node3D" type="Node3D" unique_id=1205225603]
+[node name="main game" type="Node3D" unique_id=1205225603]
 
 [node name="DayNightCycle" type="Node3D" parent="." unique_id=1911056165]
 script = ExtResource("1_074og")
@@ -218,3 +219,6 @@ script = ExtResource("1_yaehf")
 
 [node name="water" type="Node3D" parent="." unique_id=1962134055]
 script = ExtResource("19_82xsv")
+
+[node name="goblin camp" type="Node3D" parent="." unique_id=567274500]
+script = ExtResource("20_82xsv")

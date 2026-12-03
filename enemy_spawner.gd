@@ -1,32 +1,33 @@
 extends Node
-## Spawns enemies at random spots near the player instead of having them placed in the scene.
-## Add this to a plain Node in your main scene. On start it takes the enemy that is already in the scene as the template
-## (or use the enemy_scene slot), removes every pre-placed enemy, and from then on keeps `max_enemies` alive near you.
-## Any enemy that ends up further than despawn_distance from the player is removed at once.
+## Goblins scattered around the whole world.
+## Add this to a plain Node in your main scene. It picks spots all over the world (the same spots for a given game; a few in every
+## square), but a goblin only EXISTS while you are within render_distance of its spot. Walk away and it is removed, come back
+## and it is there again. A goblin you kill stays dead (its spot stays empty) for respawn_after_death seconds.
+## Every enemy that is already placed in your scene is removed when the game starts (one of them is used as the template).
+## Goblin camps are separate (goblin_camps.gd).
 
 @export var enemy_scene: PackedScene                   # leave empty to copy the enemy already in the scene
-@export var terrain: Node                              # the ground_chunks node (leave empty to find a node with height_at)
+@export var terrain: Node                              # the ground_chunks node (leave empty to find it)
 @export var player: Node3D                             # leave empty to use the node in group "player"
-@export var max_enemies := 1                           # how many living enemies to keep around you
-@export var min_spawn_distance := 25.0                 # never closer than this to the player (metres)
-@export var max_spawn_distance := 60.0                 # never further than this
-@export var despawn_distance := 90.0                   # any enemy further away than this is removed immediately
-@export var respawn_delay := 20.0                      # seconds after one DIES before a new one appears somewhere else
-@export var despawn_replace_delay := 3.0               # seconds before a replacement appears after one is removed for being too far away
-@export var min_spot_change := 30.0                    # a new enemy never appears within this distance of where the last one appeared
-@export var spawn_on_land_only := true                 # skip spots that are in water
-@export var remove_corpses := true                     # dead enemies are also cleaned up once they are far away
+@export var cell_size := 150.0                         # the world is divided into squares of this size
+@export_range(0.0, 1.0) var spawn_chance := 0.3        # chance that a square holds a lone goblin
+@export var render_distance := 170.0                   # a goblin only exists while you are this close to its spot
+@export var despawn_distance := 220.0                  # ...and is removed again once you are further than this
+@export var min_start_distance := 110.0                # no goblins this close to the world origin / your start
+@export var respawn_after_death := 240.0               # seconds a killed goblin's spot stays empty
+@export var max_spawns_per_check := 2                  # keeps the game smooth: at most this many goblins are created at once
+@export var world_seed := 0                            # 0 = different spots every time you play; any other number = the same spots
 
 var _template: PackedScene
-var _template_node: Node3D                             # fallback copy when the placed enemy is not its own scene file
+var _template_node: Node3D
+var _active := {}                                      # square -> goblin
+var _dead_until := {}                                  # square -> time it may spawn again
 var _timer := 0.5
-var _check := 0.0
-var _last_alive := 0
-var _removed_far := false
-var _last_spot := Vector3(1e9, 0.0, 1e9)
+var _seed := 0
 
 
 func _ready() -> void:
+	_seed = world_seed if world_seed != 0 else randi()
 	_resolve.call_deferred()
 
 
@@ -39,7 +40,7 @@ func _resolve() -> void:
 				_template = load(e.scene_file_path) as PackedScene
 			else:
 				_template_node = e.duplicate() as Node3D
-		e.queue_free()                                  # nothing is pre-spawned any more
+		e.queue_free()                                  # nothing is pre-placed any more
 	if _template == null and _template_node == null:
 		push_warning("enemy_spawner: no enemy_scene set and no enemy found in the scene to copy")
 
@@ -47,28 +48,80 @@ func _resolve() -> void:
 func _process(delta: float) -> void:
 	if _template == null and _template_node == null:
 		return
-	var p := _get_player()
-	if p == null:
-		return
-	_check -= delta
-	if _check <= 0.0:
-		_check = 0.25
-		_despawn_far(p)
-	var alive := _alive_count()
-	if alive < _last_alive and not _removed_far:
-		_timer = respawn_delay                          # one died: nothing new for a good while
-	_removed_far = false
-	_last_alive = alive
 	_timer -= delta
 	if _timer > 0.0:
 		return
-	if _alive_count() >= max_enemies:
-		_timer = 0.5
+	_timer = 0.5
+	var p := _get_player()
+	var t := _get_terrain()
+	if p == null or t == null:
 		return
-	if _spawn_near(p):
-		_timer = 0.3
+	var now := Time.get_ticks_msec() / 1000.0
+	var pp := p.global_position
+	# 1. remove goblins that are far away, note the ones that died
+	for key in _active.keys():
+		var g = _active[key]
+		if g == null or not is_instance_valid(g) or g.is_queued_for_deletion():
+			_active.erase(key)
+			continue
+		if g.get("is_dead") == true:
+			_dead_until[key] = now + respawn_after_death
+			_active.erase(key)                          # the body fades and removes itself
+			continue
+		var d := Vector2(g.global_position.x - pp.x, g.global_position.z - pp.z).length()
+		if d > despawn_distance:
+			g.queue_free()
+			_active.erase(key)
+	# 2. create goblins for squares that came within render_distance
+	var made := 0
+	var c0 := Vector2i(floori((pp.x - render_distance) / cell_size), floori((pp.z - render_distance) / cell_size))
+	var c1 := Vector2i(floori((pp.x + render_distance) / cell_size), floori((pp.z + render_distance) / cell_size))
+	for i in range(c0.x, c1.x + 1):
+		for j in range(c0.y, c1.y + 1):
+			var key := Vector2i(i, j)
+			if _active.has(key) or (_dead_until.has(key) and float(_dead_until[key]) > now):
+				continue
+			var rng := RandomNumberGenerator.new()
+			rng.seed = hash(Vector3i(_seed, i, j))
+			if rng.randf() > spawn_chance:
+				continue
+			var x := (float(i) + rng.randf_range(0.1, 0.9)) * cell_size
+			var z := (float(j) + rng.randf_range(0.1, 0.9)) * cell_size
+			if Vector2(x - pp.x, z - pp.z).length() > render_distance:
+				continue
+			if made >= max_spawns_per_check:
+				return
+			if _try_spawn(key, x, z, rng.randf() * TAU, p, t):
+				made += 1
+
+
+func _try_spawn(key: Vector2i, x: float, z: float, yaw: float, p: Node3D, t: Node) -> bool:
+	if Vector2(x, z).length() < min_start_distance:
+		return false
+	if t.has_method("is_wet_at") and t.call("is_wet_at", x, z, 3.0):
+		return false                                    # not in water, beside a river, or in a camp
+	var h: float = t.call("height_at", x, z)
+	var slope := absf(float(t.call("height_at", x + 2.0, z)) - float(t.call("height_at", x - 2.0, z))) + absf(float(t.call("height_at", x, z + 2.0)) - float(t.call("height_at", x, z - 2.0)))
+	if slope > 3.0:
+		return false
+	# only when the real ground exists there (so it doesn't fall through): ask the physics world
+	var space := p.get_world_3d().direct_space_state
+	var q := PhysicsRayQueryParameters3D.create(Vector3(x, h + 30.0, z), Vector3(x, h - 30.0, z))
+	var hit := space.intersect_ray(q)
+	if hit.is_empty():
+		return false
+	var e: Node3D = null
+	if _template != null:
+		e = _template.instantiate() as Node3D
 	else:
-		_timer = 0.2                                    # no good spot found, try again soon
+		e = _template_node.duplicate() as Node3D
+	if e.get("auto_respawn") != null:
+		e.set("auto_respawn", false)                    # it is removed after it dies, not revived where it started
+	get_parent().add_child(e)
+	e.global_position = (hit["position"] as Vector3) + Vector3(0.0, 0.4, 0.0)
+	e.rotation.y = yaw
+	_active[key] = e
+	return true
 
 
 func _get_player() -> Node3D:
@@ -78,7 +131,7 @@ func _get_player() -> Node3D:
 	return player
 
 
-func _terrain() -> Node:
+func _get_terrain() -> Node:
 	if terrain and is_instance_valid(terrain):
 		return terrain
 	for n in get_tree().root.find_children("*", "Node", true, false):
@@ -86,59 +139,3 @@ func _terrain() -> Node:
 			terrain = n
 			break
 	return terrain
-
-
-func _alive_count() -> int:
-	var c := 0
-	for e in get_tree().get_nodes_in_group("enemy"):
-		if e.is_queued_for_deletion():
-			continue
-		if e.get("is_dead") != true:
-			c += 1
-	return c
-
-
-func _despawn_far(p: Node3D) -> void:
-	var limit2 := despawn_distance * despawn_distance
-	for e in get_tree().get_nodes_in_group("enemy"):
-		var n := e as Node3D
-		if n == null or n.is_queued_for_deletion():
-			continue
-		if n.get("is_dead") == true and not remove_corpses:
-			continue
-		var d := n.global_position - p.global_position
-		d.y = 0.0
-		if d.length_squared() > limit2:
-			if n.get("is_dead") != true:
-				_removed_far = true
-				_timer = maxf(_timer, despawn_replace_delay)
-			n.queue_free()
-
-
-func _spawn_near(p: Node3D) -> bool:
-	var t := _terrain()
-	for i in 12:
-		var ang := randf() * TAU
-		var dist := randf_range(min_spawn_distance, max_spawn_distance)
-		var x := p.global_position.x + cos(ang) * dist
-		var z := p.global_position.z + sin(ang) * dist
-		var y := p.global_position.y
-		if Vector2(x - _last_spot.x, z - _last_spot.z).length() < min_spot_change:
-			continue
-		if t != null:
-			if spawn_on_land_only and t.has_method("water_depth_at") and float(t.call("water_depth_at", x, z)) > 0.0:
-				continue
-			y = float(t.call("height_at", x, z))
-		var e: Node3D = null
-		if _template != null:
-			e = _template.instantiate() as Node3D
-		else:
-			e = _template_node.duplicate() as Node3D
-		if e.get("auto_respawn") != null:
-			e.set("auto_respawn", false)                # it is removed after it dies, not revived where it started
-		get_parent().add_child(e)
-		_last_spot = Vector3(x, y, z)
-		e.global_position = Vector3(x, y + 0.5, z)
-		e.rotation.y = randf() * TAU
-		return true
-	return false

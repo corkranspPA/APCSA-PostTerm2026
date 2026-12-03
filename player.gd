@@ -1,6 +1,6 @@
 extends CharacterBody3D
 
-@export var speed := 7.0            # brisk walking pace, m/s
+@export var speed := 9.0            # brisk walking pace, m/s
 @export var sprint_speed := 11.5    # top sustained sprint, m/s
 @export var crouch_speed := 2.6     # crouched movement speed, m/s
 

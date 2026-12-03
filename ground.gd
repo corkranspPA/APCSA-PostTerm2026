@@ -99,11 +99,21 @@ extends Node3D
 @export var cycle_snow_source_height := 40.0           # mountains taller than this feed a snowmelt river
 @export_range(0.0, 1.0) var cycle_spring_chance := 0.5 # chance that a hilly 600 m square holds a spring (a river that starts as a pool)
 @export var cycle_spring_min_height := 3.0             # springs only rise on ground higher than this
+@export var cycle_fall_height := 4.5                   # a river over steep ground drops in waterfalls at least this tall (lower = more, smaller falls)
+@export var cycle_rapid_gradient := 0.12               # how steep a river can run along the ground before it turns into waterfalls (0.12 = 12 %)
 @export var cycle_river_width := 1.0                   # 1 = normal; 2 = twice as wide rivers
 @export var cycle_max_length := 2400.0                 # how far a river runs before it ends in a pond (metres)
 @export var cycle_cell_size := 600.0                   # one possible river source per square of this size
 var water_rise := 0.0                                  # how far rain and snowmelt have raised every water surface (set by water.gd)
 var rivers: RiverNet
+var _camp_cache := {}
+var _camp_mtx := Mutex.new()
+
+@export_group("Goblin camps")
+@export var camps_enabled := true                      # flat clearings for goblin camps (goblin_camps.gd builds the camps on them)
+@export var camp_cell_size := 480.0                    # at most one camp per square of this size
+@export_range(0.0, 1.0) var camp_chance := 0.5         # chance that a square has a camp (if the ground there is flat enough and dry)
+@export var camp_start_clear := 170.0                  # no camps this close to the world origin / your start
 
 @export_group("Snow build-up")
 @export var snow_line_high := 70.0                     # with a little snow on the ground, snow only settles above this height (the big mountains)
@@ -516,6 +526,8 @@ func is_water_at(x: float, z: float) -> bool:
 
 ## True in or right beside water (a river, a pond, the shore of a lake): trees and the like should not go here.
 func is_wet_at(x: float, z: float, margin: float = 1.5) -> bool:
+	if is_camp_at(x, z, 3.0 + margin):
+		return true                                     # (no trees in a goblin camp either)
 	if not water_enabled:
 		return false
 	if height_at(x, z) < water_level + 0.7:
@@ -565,6 +577,8 @@ func _range_height(x: float, z: float) -> float:
 ## Includes the ground built up under floating objects. (Safe to call from any thread.)
 func height_at(x: float, z: float) -> float:
 	var h := _natural_height(x, z)
+	if camps_enabled:
+		h = _camp_flat(x, z, h)
 	var a := _anchors                                   # the list is only ever replaced as a whole, so reading it from threads is safe
 	var i := 0
 	while i < a.size():
@@ -1427,6 +1441,112 @@ func _make_body_node(data: Dictionary, parent: Node3D) -> StaticBody3D:
 
 
 # -------------------------
+# GOBLIN CAMP SITES (flat clearings; goblin_camps.gd puts the camps on them)
+# -------------------------
+## Where a camp WOULD go in this square, from the seed alone: [x, z, flat radius, kind (0 small, 1 medium, 2 large), yaw], or empty.
+func _camp_candidate(c: Vector2i, attempt: int = 0) -> PackedFloat32Array:
+	var sd := _seed + 501
+	if _hfrac(sd, c.x, c.y) > camp_chance:
+		return PackedFloat32Array()
+	var ao := attempt * 17
+	var x := (float(c.x) + 0.15 + 0.7 * _hfrac(sd + 1 + ao, c.x, c.y)) * camp_cell_size
+	var z := (float(c.y) + 0.15 + 0.7 * _hfrac(sd + 2 + ao, c.x, c.y)) * camp_cell_size
+	if Vector2(x, z).length() < camp_start_clear:
+		return PackedFloat32Array()
+	var k := _hfrac(sd + 3, c.x, c.y)
+	var kind := 0 if k < 0.4 else (1 if k < 0.8 else 2)
+	var r := 19.0 if kind == 0 else (24.0 if kind == 1 else 29.0)
+	return PackedFloat32Array([x, z, r, float(kind), _hfrac(sd + 4, c.x, c.y) * TAU])
+
+
+## The checked camp for a square: [x, z, ground height, flat radius, kind, yaw] or empty (the ground there is too steep, wet, or by a river).
+func camp_site(c: Vector2i) -> PackedFloat32Array:
+	_camp_mtx.lock()
+	if _camp_cache.has(c):
+		var cached: PackedFloat32Array = _camp_cache[c]
+		_camp_mtx.unlock()
+		return cached
+	var res := PackedFloat32Array()
+	var base := _camp_candidate(c)
+	for attempt in (8 if base.size() > 0 else 0):
+		var cd := _camp_candidate(c, attempt)
+		if cd.size() == 0:
+			continue
+		var x := cd[0]
+		var z := cd[1]
+		var r := cd[2]
+		var hs := PackedFloat32Array()
+		hs.append(_hydro_height(x, z))
+		for i in 8:
+			var a := TAU * float(i) / 8.0
+			hs.append(_hydro_height(x + cos(a) * r * 0.5, z + sin(a) * r * 0.5))
+			hs.append(_hydro_height(x + cos(a) * r, z + sin(a) * r))
+		var lo := 1e9
+		var hi := -1e9
+		var sum := 0.0
+		for v in hs:
+			lo = minf(lo, v)
+			hi = maxf(hi, v)
+			sum += v
+		var mean := sum / float(hs.size())
+		var ok := lo > water_level + 1.5 and hi < 75.0 and hi - lo < 10.0
+		if ok and cycle_enabled and rivers != null:
+			ok = not rivers.near_river(x, z, r + 8.0)
+		if ok:
+			res = PackedFloat32Array([x, z, mean, r, cd[3], cd[4]])
+			break
+	_camp_cache[c] = res
+	_camp_mtx.unlock()
+	return res
+
+
+## Camps (as camp_site arrays) whose flat ground comes within radius of (x, z).
+func camp_sites_near(x: float, z: float, radius: float) -> Array:
+	var out: Array = []
+	if not camps_enabled:
+		return out
+	var c0 := Vector2i(floori((x - radius) / camp_cell_size), floori((z - radius) / camp_cell_size))
+	var c1 := Vector2i(floori((x + radius) / camp_cell_size), floori((z + radius) / camp_cell_size))
+	for i in range(c0.x, c1.x + 1):
+		for j in range(c0.y, c1.y + 1):
+			if _camp_candidate(Vector2i(i, j)).size() == 0:
+				continue
+			var cx := clampf(x, float(i) * camp_cell_size, float(i + 1) * camp_cell_size)
+			var cz := clampf(z, float(j) * camp_cell_size, float(j + 1) * camp_cell_size)
+			if Vector2(cx - x, cz - z).length() > radius + 30.0:
+				continue
+			var st := camp_site(Vector2i(i, j))
+			if st.size() > 0:
+				out.append(st)
+	return out
+
+
+## Pulls the ground flat inside a camp clearing and blends it back into the land around it.
+func _camp_flat(x: float, z: float, h: float) -> float:
+	var c := Vector2i(floori(x / camp_cell_size), floori(z / camp_cell_size))
+	if _camp_candidate(c).size() == 0:
+		return h
+	var st := camp_site(c)
+	if st.size() == 0:
+		return h
+	var d := Vector2(x - st[0], z - st[1]).length()
+	if d > st[3] + 18.0:
+		return h
+	return lerpf(st[2], h, smoothstep(st[3], st[3] + 18.0, d))
+
+
+## True inside a camp clearing (plus a margin).
+func is_camp_at(x: float, z: float, margin: float = 0.0) -> bool:
+	if not camps_enabled:
+		return false
+	var c := Vector2i(floori(x / camp_cell_size), floori(z / camp_cell_size))
+	if _camp_candidate(c).size() == 0:
+		return false
+	var st := camp_site(c)
+	return st.size() > 0 and Vector2(x - st[0], z - st[1]).length() <= st[3] + margin
+
+
+# -------------------------
 # THE WATER CYCLE: snowmelt rivers and springs that run downhill into lakes and ponds
 # -------------------------
 ## Every river starts at a spring (on hills and plains) or as snowmelt on a big mountain, runs down the steepest way, and ends in a
@@ -1447,6 +1567,8 @@ class RiverNet extends RefCounted:
 	var spring_min_h := 3.0
 	var spring_chance := 0.5
 	var width_scale := 1.0
+	var fall_height := 4.5
+	var rapid_gradient := 0.12
 	var main_tid := 0
 	var main_blocking := true                           # until the world has started, the main thread waits for rivers instead of skipping them
 	var mtx := Mutex.new()
@@ -1471,6 +1593,8 @@ class RiverNet extends RefCounted:
 		spring_chance = float(t.get("cycle_spring_chance"))
 		spring_min_h = float(t.get("cycle_spring_min_height"))
 		width_scale = float(t.get("cycle_river_width"))
+		fall_height = float(t.get("cycle_fall_height"))
+		rapid_gradient = float(t.get("cycle_rapid_gradient"))
 		spawn_clear = float(t.get("spawn_flat_radius")) * 2.5 + 10.0
 		reg = int(ceil(float(max_steps) * step / cell)) + 1
 		main_tid = OS.get_thread_caller_id()
@@ -1577,52 +1701,102 @@ class RiverNet extends RefCounted:
 		return {"pts": pts, "gh": gh, "reached": reached}
 
 
+	## Turns a traced path into a river. The path is cut into 4 m pieces and given a surface height: where the ground is gently
+	## sloped the water follows it (rapids); where it is steep the river runs level over a lip and drops to the natural level in a
+	## waterfall, with a deeper, wider plunge pool at the foot. The ground in the channel is raised or cut to match.
 	func _build(tr: Dictionary, kind: int, c: Vector2i) -> void:
-		var pts: PackedVector2Array = tr["pts"]
-		var gh: PackedFloat32Array = tr["gh"]
+		var path: PackedVector2Array = tr["pts"]
 		var reached: bool = tr["reached"]
-		var n := pts.size()
 		var r1 := float(T.call("_hfrac", sd + 303, c.x, c.y))
 		var hw0 := (0.9 if kind == 1 else 1.4) * width_scale
 		var hw1 := lerpf(3.4, 5.6, r1) * width_scale
+		var ds := 4.0
+		var cum := PackedFloat32Array([0.0])
+		for i in range(1, path.size()):
+			cum.append(cum[i - 1] + path[i].distance_to(path[i - 1]))
+		var total: float = cum[cum.size() - 1]
+		var m := int(total / ds) + 1
+		if m < 6:
+			return
 		var xs := PackedFloat32Array()
 		var zs := PackedFloat32Array()
-		var beds := PackedFloat32Array()
 		var surfs := PackedFloat32Array()
+		var wds := PackedFloat32Array()
 		var hws := PackedFloat32Array()
-		var steeps := PackedFloat32Array()
-		var prev_bed := 1e9
-		var prev_surf := 1e9
-		var cut := false
-		for i in n:
-			var f := float(i) / float(maxi(n - 1, 1))
+		var foots: Array = []
+		var n_prev := 1e9
+		var s_prev := 1e9
+		var seg_i := 0
+		var ended_in_water := false
+		for k in m:
+			var d := float(k) * ds
+			while seg_i < path.size() - 2 and cum[seg_i + 1] < d:
+				seg_i += 1
+			var span := maxf(cum[seg_i + 1] - cum[seg_i], 0.001)
+			var pos := path[seg_i].lerp(path[seg_i + 1], clampf((d - cum[seg_i]) / span, 0.0, 1.0))
+			var g := _hh(pos)
+			var f := float(k) / float(maxi(m - 1, 1))
 			var wd := lerpf(0.6, 1.6, pow(f, 0.7))
-			var depth := wd + 0.8
-			var bed := minf(prev_bed - 0.01, gh[i] - depth)
-			var surf := maxf(bed + wd, wl)
-			surf = minf(surf, prev_surf)
-			bed = surf - wd
-			if gh[i] - bed > 11.0 and i > 2:
-				cut = true
+			var hw := lerpf(hw0, hw1, pow(f, 0.6))
+			var in_water := g < wl + 0.5
+			var nk := minf(n_prev - 0.01, g - 0.8)
+			if in_water:
+				nk = wl
+			nk = maxf(nk, wl)
+			if g - nk > 9.0 and k > 2:
 				break
-			prev_bed = bed
-			prev_surf = surf
-			xs.append(pts[i].x)
-			zs.append(pts[i].y)
-			beds.append(bed)
-			surfs.append(surf)
-			hws.append(lerpf(hw0, hw1, pow(f, 0.6)))
-		n = xs.size()
-		if n < 5:
+			n_prev = nk
+			var sk := nk if s_prev > 1e8 else maxf(nk, s_prev - rapid_gradient * ds)
+			if s_prev < 1e8 and sk - nk > fall_height and xs.size() > 0:
+				# the river runs out level over a lip and drops to the natural level
+				var drop := surfs[surfs.size() - 1] - nk
+				var lip := Vector2(xs[xs.size() - 1], zs[zs.size() - 1])
+				var dirv := (pos - lip).normalized()
+				var run := clampf(drop * 0.42, 1.6, ds - 0.4)
+				var fp := lip + dirv * run
+				xs.append(fp.x)
+				zs.append(fp.y)
+				surfs.append(nk)
+				wds.append(wd)
+				hws.append(hw)
+				foots.append(xs.size() - 1)
+				sk = nk
+			xs.append(pos.x)
+			zs.append(pos.y)
+			surfs.append(sk)
+			wds.append(wd)
+			hws.append(hw)
+			s_prev = sk
+			if in_water:
+				ended_in_water = true
+				break
+		var n := xs.size()
+		if n < 6:
 			return
+		reached = reached and ended_in_water
+		# wider, deeper plunge pools below each waterfall
+		for j in foots:
+			var dd := 0.0
+			for i in range(j, n):
+				if i > j:
+					dd += Vector2(xs[i] - xs[i - 1], zs[i] - zs[i - 1]).length()
+				if dd > 28.0:
+					break
+				var w := exp(-dd / 8.0)
+				hws[i] = hws[i] * (1.0 + 0.8 * w)
+				wds[i] = wds[i] + 1.3 * w
+		var beds := PackedFloat32Array()
+		var steeps := PackedFloat32Array()
 		var falls: Array = []
 		for i in n:
+			beds.append(surfs[i] - wds[i])
 			var sl := 0.0
 			if i < n - 1:
-				var drop := surfs[i] - surfs[i + 1]
-				sl = drop / step
-				if drop >= 2.2:
-					falls.append(Vector4((xs[i] + xs[i + 1]) * 0.5, surfs[i + 1], (zs[i] + zs[i + 1]) * 0.5, drop))
+				var ln := maxf(Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length(), 0.1)
+				var drp := surfs[i] - surfs[i + 1]
+				sl = drp / ln
+				if sl > 0.9 and drp >= fall_height * 0.6:
+					falls.append(Vector4(xs[i + 1], surfs[i + 1], zs[i + 1], drp))
 			steeps.append(smoothstep(0.22, 0.7, sl))
 		var id := rivers.size()
 		var minx := 1e9
@@ -1723,25 +1897,31 @@ class RiverNet extends RefCounted:
 		var key := _hk(floori(x / HC), floori(z / HC))
 		var ids = shash.get(key)
 		if ids != null:
+			var best := 1e9
+			var bo := -1
+			var bt := 0.0
+			var bd := 0.0
 			for id in ids:
 				var o: int = id * S
 				var r := _seg_near(o, x, z)
 				if r.x < 0.0:
 					continue
-				var t := r.y
-				var d := r.x
-				var hw := lerpf(seg[o + 6], seg[o + 7], t)
-				var bed := lerpf(seg[o + 4], seg[o + 5], t)
-				var surf := lerpf(seg[o + 8], seg[o + 9], t)
-				var tgt := 0.0
-				if d < hw:
-					var q := d / hw
-					tgt = bed + (surf - bed) * q * q
+				var edge := r.x - lerpf(seg[o + 6], seg[o + 7], r.y)
+				if edge < best:
+					best = edge
+					bo = o
+					bt = r.y
+					bd = r.x
+			if bo >= 0:
+				var hw := lerpf(seg[bo + 6], seg[bo + 7], bt)
+				var bed := lerpf(seg[bo + 4], seg[bo + 5], bt)
+				var surf := lerpf(seg[bo + 8], seg[bo + 9], bt)
+				if bd < hw:
+					var q := bd / hw
+					out = bed + (surf - bed) * q * q                # the channel floor is set to the river bed (raised or cut)
 				else:
-					var m := smoothstep(0.0, 1.0, (d - hw) / (hw * 0.9 + 4.0))
-					tgt = lerpf(surf, h, m)
-				if tgt < out:
-					out = tgt
+					var mm := smoothstep(0.0, 1.0, (bd - hw) / (hw * 0.9 + 4.0))
+					out = lerpf(surf, h, mm)                        # banks blend from the water's edge into the ground
 		var pids = phash.get(key)
 		if pids != null:
 			for id in pids:
@@ -1828,6 +2008,40 @@ class RiverNet extends RefCounted:
 					break
 		mtx.unlock()
 		return res
+
+
+	## True if a river or pond comes within about `rad` metres of (x, z). Always works out the rivers first (never skips).
+	func near_river(x: float, z: float, rad: float) -> bool:
+		mtx.lock()
+		_ensure_region_locked(x, z)
+		var hit := false
+		var pts: Array = [Vector2.ZERO]
+		for i in 8:
+			var a := TAU * float(i) / 8.0
+			pts.append(Vector2.from_angle(a) * rad * 0.5)
+			pts.append(Vector2.from_angle(a) * rad)
+		for p in pts:
+			var pv: Vector2 = p
+			var px: float = x + pv.x
+			var pz: float = z + pv.y
+			var key := _hk(floori(px / HC), floori(pz / HC))
+			var ids = shash.get(key)
+			if ids != null:
+				for id in ids:
+					if _seg_near(int(id) * S, px, pz).x >= 0.0:
+						hit = true
+						break
+			var pids = phash.get(key)
+			if not hit and pids != null:
+				for id in pids:
+					var pd: Dictionary = ponds[id]
+					if Vector2(px - float(pd["x"]), pz - float(pd["z"])).length() < float(pd["r"]) + float(pd["ring"]) + 4.0:
+						hit = true
+						break
+			if hit:
+				break
+		mtx.unlock()
+		return hit
 
 
 	## Rivers and ponds whose area comes within radius of (x, z): [rivers, ponds] (the dictionaries are never changed once made).

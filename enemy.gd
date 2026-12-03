@@ -65,7 +65,7 @@ var look_target := Vector3.ZERO           # world position of whoever shot it
 @export var attack_hit_radius := 3.0     # CHANGED (was 1.8): how close the player must be during the lunge to get hit
 @export var attack_knockback := 9.0
 
-@export var sprint_speed := 10.0          # NEW: speed when it is running at you from far away
+@export var sprint_speed := 8.0          # NEW: speed when it is running at you from far away
 @export var sprint_min_distance := 0.0    # sprint while you are further than this (0 = he sprints all the way in and never slows down)
 @export var hunt_time := 5.0              # NEW: how long he keeps tracking you after you get away (he runs at wherever you are, even without seeing you)
 @export var swipe_hit_time := 0.4         # NEW: how far through the swipe (0-1) the claws land
@@ -180,6 +180,8 @@ var _jelly_was_on_floor := true
 # RESPAWN
 # =========================
 @export var respawn_time := 5.0
+@export var leash_radius := 0.0                     # >0: a goblin that gets this far from home_position gives up the chase and walks back (camp goblins)
+@export var home_position := Vector3.INF             # where it walks back to when it is not hunting (set by goblin_camps.gd)
 @export var auto_respawn := true                    # false = the body is removed after it fades instead of getting back up where it started (enemy_spawner.gd turns this off)
 var spawn_position: Vector3 = Vector3.ZERO
 var spawn_rotation: Vector3 = Vector3.ZERO
@@ -364,6 +366,12 @@ func _physics_process(delta: float) -> void:
 		elif state == State.IDLE or state == State.ALERT:
 			state = State.CHASING
 
+	if leash_radius > 0.0 and home_position.is_finite() and state != State.ATTACKING and not swimming:
+		if Vector2(global_position.x - home_position.x, global_position.z - home_position.z).length() > leash_radius:
+			state = State.IDLE                                      # too far from camp: give up and walk home
+			_hunt_timer = 0.0
+			lost_sight_timer = 0.0
+
 	if swimming and state != State.ATTACKING:
 		# In deep water: if you are in the water too (and it is hunting you) it swims straight after you; otherwise it swims for the
 		# nearest shore.
@@ -377,8 +385,11 @@ func _physics_process(delta: float) -> void:
 	else:
 		match state:
 			State.IDLE:
-				velocity.x = move_toward(velocity.x, 0.0, move_accel * 2.0 * delta)
-				velocity.z = move_toward(velocity.z, 0.0, move_accel * 2.0 * delta)
+				if leash_radius > 0.0 and home_position.is_finite() and Vector2(global_position.x - home_position.x, global_position.z - home_position.z).length() > 2.5:
+					_move_toward(home_position, move_speed)         # back to the camp
+				else:
+					velocity.x = move_toward(velocity.x, 0.0, move_accel * 2.0 * delta)
+					velocity.z = move_toward(velocity.z, 0.0, move_accel * 2.0 * delta)
 			State.ALERT:
 				_move_toward(last_known_position, sprint_speed if global_position.distance_to(last_known_position) > 6.0 else -1.0)
 				if global_position.distance_to(last_known_position) < 0.5:
