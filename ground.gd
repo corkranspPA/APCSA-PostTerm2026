@@ -48,6 +48,7 @@ extends Node3D
 @export var detail_height := 0.5                       # small bumps on top of everything (more variation up close)
 @export var detail_wavelength := 14.0
 @export_range(0.0, 1.0) var mountain_amount := 0.35    # chance that each mountain slot holds a mountain (0 = none, 1 = every slot)
+@export_range(0.0, 1.0) var volcano_chance := 0.18             # share of mountains that are volcanoes (a cone with a crater of lava)
 @export var mountain_height := 100.0                   # how high a typical mountain stands above the ground (metres); each one varies a bit
 @export_range(0.0, 1.0) var mountain_height_variation := 0.6   # how much the height differs from mountain to mountain (0 = all alike, 1 = from low hills to giants)
 @export_range(0.0, 1.0) var mountain_wall_chance := 0.5        # share of mountains with flat walls and sheer faces (flat-topped mesas, stepped terraces, one-sided cliffs). The rest are peaks.
@@ -91,6 +92,16 @@ extends Node3D
 @export var river_depth := 7.0
 @export_range(0.0, 1.0) var river_coverage := 0.55     # how much of the world can have rivers (lower = fewer, longer gaps)
 @export var water_max_land_height := 14.0              # lakes, ponds and rivers fade out on ground higher than this (so none on mountains)
+@export_group("Ground materials")
+@export var materials_enabled := true                  # patches of bare dirt, gravel, dry sand, clay, mossy rock and volcanic ash
+@export var material_patch_size := 160.0               # how big the patches are (metres)
+@export var dirt_color := Color(0.43, 0.32, 0.21)
+@export var gravel_color := Color(0.56, 0.54, 0.5)
+@export var dry_sand_color := Color(0.85, 0.77, 0.53)
+@export var clay_color := Color(0.63, 0.4, 0.28)
+@export var moss_color := Color(0.2, 0.34, 0.16)
+@export var ash_color := Color(0.13, 0.12, 0.12)
+@export_group("")
 @export var sand_color := Color(0.80, 0.72, 0.50)      # beaches and lake shores
 @export_range(0.0, 1.0) var sand_amount := 0.9
 
@@ -193,6 +204,8 @@ var _n_detail: FastNoiseLite
 var _n_plains: FastNoiseLite
 var _n_mask: FastNoiseLite
 var _n_ridge: FastNoiseLite
+var _n_mat1: FastNoiseLite
+var _n_mat2: FastNoiseLite
 var _n_patch: FastNoiseLite
 var _n_water: FastNoiseLite
 var _n_warp: FastNoiseLite
@@ -333,6 +346,8 @@ func _setup_noise() -> void:
 	_n_plains = _make_noise(3, plains_wavelength, 2)
 	_n_mask = _make_noise(4, 300.0, 2)                  # wobbles the outline of each mountain
 	_n_ridge = _make_noise(5, 80.0, 3)                  # lumps on the mountain surface
+	_n_mat1 = _make_noise(21, material_patch_size, 2)   # where dirt, dry sand lie
+	_n_mat2 = _make_noise(22, material_patch_size * 0.7, 2)   # where gravel and clay lie
 	_n_patch = _make_noise(6, 22.0, 2)
 	_n_water = _make_noise(7, river_wavelength, 2)
 	_n_warp = _make_noise(8, 450.0, 2)
@@ -372,6 +387,9 @@ func _base_height(x: float, z: float) -> float:
 							lump = 0.6 + 0.8 * ridge
 						2:   # MESA: steep walls all round and a flat top
 							prof = smoothstep(0.0, 0.15, f)
+							lump = 0.97 + 0.06 * ridge
+						5:   # VOLCANO: a steep cone with a crater in the top
+							prof = pow(f, 1.12) * (1.0 - 0.14 * smoothstep(0.975, 0.995, f))
 							lump = 0.97 + 0.06 * ridge
 						3:   # TERRACED: flat ledges with a sheer wall between each one, like layered cliffs
 							var steps: float = m[7]
@@ -809,7 +827,7 @@ func _rebuild_rect(r: Rect2) -> void:
 
 ## Each square slot of the world (mountain_spacing metres wide) may hold ONE mountain, decided by the seed alone,
 ## so the same mountain is always in the same place. Returns [x, z, radius, height, kind, cos angle, sin angle, steps]; an empty
-## array means no mountain. kind: 0 = peak, 1 = crag, 2 = mesa (flat top, steep walls), 3 = terraced cliffs, 4 = one-sided cliff.
+## array means no mountain. kind: 0 = peak, 1 = crag, 2 = mesa (flat top, steep walls), 3 = terraced cliffs, 4 = one-sided cliff, 5 = volcano.
 func _mountain_at(cell: Vector2i) -> PackedFloat32Array:
 	_mtn_mutex.lock()
 	if _mtn_cells.has(cell):
@@ -831,11 +849,14 @@ func _mountain_at(cell: Vector2i) -> PackedFloat32Array:
 		var type_roll := rng.randf()
 		var angle := rng.randf() * TAU
 		var steps := float(rng.randi_range(3, 5))
+		var vroll := rng.randf()
 		var kind := 0
 		if wall_roll < mountain_wall_chance:
 			kind = 2 if type_roll < 0.34 else (3 if type_roll < 0.67 else 4)
 		else:
 			kind = 1 if type_roll < 0.3 else 0
+		if vroll < volcano_chance:
+			kind = 5
 		if sqrt(mx * mx + mz * mz) > radius + spawn_flat_radius * 2.0:   # never on top of the spawn area
 			res = PackedFloat32Array([mx, mz, radius, height, float(kind), cos(angle), sin(angle), steps])
 	_mtn_mutex.lock()
@@ -844,9 +865,59 @@ func _mountain_at(cell: Vector2i) -> PackedFloat32Array:
 	return res
 
 
+## Volcano influence at a point: x = how much volcanic ash covers the ground, y = how much lava. (0, 0) away from volcanoes.
+func _volcano_info(x: float, z: float) -> Vector2:
+	if mountain_amount <= 0.0 or volcano_chance <= 0.0:
+		return Vector2.ZERO
+	var cx := floori(x / mountain_spacing)
+	var cz := floori(z / mountain_spacing)
+	var best := Vector2.ZERO
+	for ox in range(-1, 2):
+		for oz in range(-1, 2):
+			var m := _mountain_at(Vector2i(cx + ox, cz + oz))
+			if m.size() == 0 or int(m[4]) != 5:
+				continue
+			var d := Vector2(x - m[0], z - m[1]).length() / m[2]
+			if d > 1.05:
+				continue
+			var ash := 1.0 - smoothstep(0.5, 1.0, d)
+			var ridge := _n_ridge.get_noise_2d(x, z) * 0.5 + 0.5
+			var lava := (1.0 - smoothstep(0.1, 0.16, d))
+			lava = maxf(lava, smoothstep(0.62, 0.78, ridge) * (1.0 - smoothstep(0.12, 0.55, d)) * 0.9)
+			best = Vector2(maxf(best.x, ash), maxf(best.y, lava))
+	return best
+
+
+## Volcanoes whose cone comes within radius of (x, z): [x, z, crater radius, lava surface height, cone radius].
+func volcano_sites_near(x: float, z: float, radius: float) -> Array:
+	var out: Array = []
+	if mountain_amount <= 0.0 or volcano_chance <= 0.0:
+		return out
+	var c0 := Vector2i(floori((x - radius) / mountain_spacing) - 1, floori((z - radius) / mountain_spacing) - 1)
+	var c1 := Vector2i(floori((x + radius) / mountain_spacing) + 1, floori((z + radius) / mountain_spacing) + 1)
+	for i in range(c0.x, c1.x + 1):
+		for j in range(c0.y, c1.y + 1):
+			var m := _mountain_at(Vector2i(i, j))
+			if m.size() == 0 or int(m[4]) != 5:
+				continue
+			if Vector2(m[0] - x, m[1] - z).length() > radius + m[2]:
+				continue
+			out.append([m[0], m[1], m[2] * 0.1, height_at(m[0], m[1]) + 1.2, m[2]])
+	return out
+
+
 func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 	var patch := _n_patch.get_noise_2d(wx, wz) * 0.5 + 0.5
 	var col := grass_color_a.lerp(grass_color_b, patch)
+	if materials_enabled:
+		var m1 := _n_mat1.get_noise_2d(wx, wz)
+		var m2 := _n_mat2.get_noise_2d(wx, wz)
+		var speck := (patch - 0.5) * 0.18
+		col = col.lerp(dirt_color.lightened(speck), smoothstep(0.2, 0.42, m1) * 0.92)           # bare earth
+		col = col.lerp(dry_sand_color.lightened(speck * 0.6), smoothstep(0.38, 0.6, -m1) * 0.88)  # dry sandy flats
+		col = col.lerp(gravel_color.lightened(speck * 1.6), smoothstep(0.32, 0.52, m2) * 0.9)  # stony ground
+		col = col.lerp(clay_color.lightened(speck), smoothstep(0.46, 0.62, -m2) * 0.85)        # clay
+	var wet_w := 0.0
 	if water_enabled and sand_amount > 0.0:
 		var sand_w := (1.0 - smoothstep(water_level + 0.3, water_level + 1.9, h)) * sand_amount
 		col = col.lerp(sand_color.darkened(0.25 * smoothstep(water_level + 0.2, water_level - 1.0, h)), sand_w)
@@ -855,6 +926,7 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 		if not is_nan(rsurf):
 			var wet := (1.0 - smoothstep(rsurf + 0.2, rsurf + 1.2, h)) * 0.85
 			col = col.lerp(sand_color.darkened(0.3), wet)
+			wet_w = 1.0 - smoothstep(rsurf + 1.0, rsurf + 10.0, h)
 	var rock_w := 1.0 - smoothstep(rock_slope - 0.1, rock_slope + 0.1, ny)           # steep = rock
 	rock_w = maxf(rock_w, smoothstep(rock_height, rock_height + 8.0, h))             # high = rock
 	col = col.lerp(rock_color, rock_w)
@@ -862,6 +934,16 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 	col = col.lerp(snow_color, snow_w)
 	if _tint_k < 1.0:
 		col = Color.WHITE.lerp(col, _tint_k)
+	if materials_enabled:
+		if water_enabled:
+			wet_w = maxf(wet_w, 1.0 - smoothstep(water_level + 1.0, water_level + 9.0, h))
+		col = col.lerp(moss_color.lerp(grass_color_a, 0.3), clampf(rock_w * wet_w * 0.75, 0.0, 1.0))   # mossy rock by the water
+		var vi := _volcano_info(wx, wz)
+		if vi.x > 0.0:
+			var ridge2 := _n_ridge.get_noise_2d(wx, wz) * 0.5 + 0.5
+			var ashc := ash_color.lerp(Color(0.26, 0.2, 0.18), ridge2 * 0.6)
+			col = col.lerp(ashc, vi.x * 0.95)
+			col = col.lerp(Color(1.0, 0.36, 0.06), clampf(vi.y, 0.0, 1.0))             # lava on the crater floor and running down the cone
 	return col
 
 
@@ -1752,7 +1834,7 @@ class RiverNet extends RefCounted:
 				var drop := surfs[surfs.size() - 1] - nk
 				var lip := Vector2(xs[xs.size() - 1], zs[zs.size() - 1])
 				var dirv := (pos - lip).normalized()
-				var run := clampf(drop * 0.42, 1.6, ds - 0.4)
+				var run := clampf(drop * 0.34, 1.4, ds - 0.4)
 				var fp := lip + dirv * run
 				xs.append(fp.x)
 				zs.append(fp.y)
@@ -1788,6 +1870,9 @@ class RiverNet extends RefCounted:
 		var beds := PackedFloat32Array()
 		var steeps := PackedFloat32Array()
 		var falls: Array = []
+		var cliffs: Array = []                          # [lip x, lip surface, lip z, foot x, foot surface, foot z, half width, drop, lip index]
+		for j in foots:
+			cliffs.append([xs[j - 1], surfs[j - 1], zs[j - 1], xs[j], surfs[j], zs[j], hws[j - 1], surfs[j - 1] - surfs[j], j - 1])
 		for i in n:
 			beds.append(surfs[i] - wds[i])
 			var sl := 0.0
@@ -1825,7 +1910,7 @@ class RiverNet extends RefCounted:
 			seg[o + 11] = steeps[i]
 			var reach := maxf(hws[i], hws[i + 1]) * 1.9 + 5.0
 			_hash_box(shash, o / S, minf(xs[i], xs[i + 1]) - reach, maxf(xs[i], xs[i + 1]) + reach, minf(zs[i], zs[i + 1]) - reach, maxf(zs[i], zs[i + 1]) + reach)
-		rivers.append({"id": id, "kind": kind, "x": xs, "z": zs, "bed": beds, "surf": surfs, "hw": hws, "steep": steeps, "falls": falls,
+		rivers.append({"id": id, "kind": kind, "x": xs, "z": zs, "bed": beds, "surf": surfs, "hw": hws, "steep": steeps, "falls": falls, "cliffs": cliffs,
 			"minx": minx - 20.0, "maxx": maxx + 20.0, "minz": minz - 20.0, "maxz": maxz + 20.0})
 		if kind == 1:
 			_add_pond(xs[0], zs[0], 2.4, surfs[0] + 0.05, 0.9, 3.0, 1)

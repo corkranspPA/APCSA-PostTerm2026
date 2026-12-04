@@ -20,6 +20,8 @@
 [ext_resource type="Script" uid="uid://uy4r4djt2f2v" path="res://water.gd" id="19_82xsv"]
 [ext_resource type="Script" uid="uid://cc3lmy6dqh8qg" path="res://infinite_terrain.gd" id="19_cegan"]
 [ext_resource type="Script" uid="uid://cd4jwa01fg3m7" path="res://goblin_camp.gd" id="20_82xsv"]
+[ext_resource type="Script" uid="uid://ct7oojd1l1sby" path="res://world_hazards.gd" id="21_ryguw"]
+[ext_resource type="Script" uid="uid://ddga7p5rftljs" path="res://nature_scatter.gd" id="22_d13ii"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0xm2m"]
 
@@ -222,3 +224,9 @@ script = ExtResource("19_82xsv")
 
 [node name="goblin camp" type="Node3D" parent="." unique_id=567274500]
 script = ExtResource("20_82xsv")
+
+[node name="world hazards" type="Node3D" parent="." unique_id=1929946818]
+script = ExtResource("21_ryguw")
+
+[node name="nature scatter" type="Node3D" parent="." unique_id=62231508]
+script = ExtResource("22_d13ii")

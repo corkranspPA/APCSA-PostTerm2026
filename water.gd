@@ -174,6 +174,49 @@ void fragment() {
 }
 """
 
+const FALL_SHADER := """
+shader_type spatial;
+render_mode cull_disabled, shadows_disabled, specular_schlick_ggx;
+uniform sampler2D streak : repeat_enable, filter_linear_mipmap;
+uniform vec3 tint : source_color = vec3(0.62, 0.8, 0.9);
+uniform float tm = 0.0;
+uniform float flow = 1.0;
+uniform float big = 0.0;
+void fragment() {
+	float x = UV.x;
+	float y = UV.y;
+	float s1 = texture(streak, vec2(x * 0.9, y * 0.045 - tm * 0.55 * flow)).r;
+	float s2 = texture(streak, vec2(x * 2.1 + 0.31, y * 0.08 - tm * 0.9 * flow)).r;
+	float s3 = texture(streak, vec2(x * 4.3 + 0.7, y * 0.14 - tm * 1.5 * flow)).r;
+	float s = s1 * 0.45 + s2 * 0.35 + s3 * 0.3;
+	float edge = smoothstep(1.0, 0.45, abs(x));
+	float foam = smoothstep(0.42, 0.9, s);
+	vec3 base = mix(tint, vec3(1.0), 0.45 + foam * 0.55 + big * 0.15);
+	ALBEDO = base;
+	EMISSION = base * 0.22;
+	ROUGHNESS = 0.35;
+	SPECULAR = 0.5;
+	ALPHA = clamp((0.72 + s * 0.3 + big * 0.1) * mix(0.25, 1.0, edge), 0.0, 0.96);
+}
+"""
+
+const FOAM_SHADER := """
+shader_type spatial;
+render_mode cull_disabled, shadows_disabled, unshaded;
+uniform sampler2D streak : repeat_enable, filter_linear_mipmap;
+uniform float tm = 0.0;
+varying vec2 v_p;
+void vertex() { v_p = UV; }
+void fragment() {
+	float r = length(v_p);
+	float n1 = texture(streak, v_p * 0.35 + vec2(tm * 0.05, -tm * 0.08)).r;
+	float n2 = texture(streak, v_p * 0.8 - vec2(tm * 0.09, tm * 0.04)).r;
+	float f = smoothstep(0.35, 0.8, n1 * 0.6 + n2 * 0.55);
+	ALBEDO = vec3(0.95, 0.98, 1.0);
+	ALPHA = clamp((1.0 - smoothstep(0.35, 1.0, r)) * (0.25 + f * 0.75), 0.0, 0.9);
+}
+"""
+
 const UNDER_SHADER := """
 shader_type canvas_item;
 uniform vec4 tint : source_color = vec4(0.05, 0.28, 0.4, 0.55);
@@ -219,6 +262,11 @@ var _rng := RandomNumberGenerator.new()
 var _river_mat: ShaderMaterial
 var _pond_mat: ShaderMaterial
 var _river_nodes := {}                                  # river id -> MeshInstance3D
+var _cliff_nodes := {}                                  # river id -> Array of the waterfall sheets and foam pools drawn for it
+var _fall_mat: ShaderMaterial
+var _foam_mat: ShaderMaterial
+var _fall_big_mat: ShaderMaterial
+var _cliffs: Array = []                                 # [x, y, z, drop, half width] of the waterfalls near the player (for the mist)
 var _pond_nodes := {}                                   # "x,z" -> MeshInstance3D
 var _river_timer := 0.0
 var _river_pos := Vector3(1e9, 0, 1e9)
@@ -391,6 +439,12 @@ func _process_rivers(delta: float, cp: Vector3) -> void:
 		_river_mat.set_shader_parameter("rise", water_rise)
 		_pond_mat.set_shader_parameter("tm", _t)
 		_pond_mat.set_shader_parameter("rise", water_rise)
+		for fm in [_fall_mat, _fall_big_mat, _foam_mat]:
+			if fm != null:
+				fm.set_shader_parameter("tm", _t)
+		for fm in [_fall_mat, _fall_big_mat]:
+			if fm != null:
+				fm.set_shader_parameter("flow", clampf(flow_amount, 0.7, 2.0))
 
 
 func _physics_process(delta: float) -> void:
@@ -610,6 +664,27 @@ func _update_flow(delta: float) -> void:
 
 
 func _make_river_materials() -> void:
+	var fn := FastNoiseLite.new()
+	fn.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	fn.frequency = 0.03
+	fn.fractal_octaves = 3
+	var streak_tex := NoiseTexture2D.new()
+	streak_tex.noise = fn
+	streak_tex.width = 256
+	streak_tex.height = 256
+	streak_tex.seamless = true
+	var fsh := Shader.new()
+	fsh.code = FALL_SHADER
+	_fall_mat = ShaderMaterial.new()
+	_fall_mat.shader = fsh
+	_fall_mat.set_shader_parameter("streak", streak_tex)
+	_fall_big_mat = _fall_mat.duplicate() as ShaderMaterial
+	_fall_big_mat.set_shader_parameter("big", 1.0)
+	var fo := Shader.new()
+	fo.code = FOAM_SHADER
+	_foam_mat = ShaderMaterial.new()
+	_foam_mat.shader = fo
+	_foam_mat.set_shader_parameter("streak", streak_tex)
 	var sh := Shader.new()
 	sh.code = RIVER_SHADER
 	_river_mat = ShaderMaterial.new()
@@ -651,7 +726,7 @@ func _make_particles() -> void:
 	ramp.offsets = PackedFloat32Array([0.0, 0.25, 1.0])
 	var rt := GradientTexture1D.new()
 	rt.gradient = ramp
-	for i in 3:
+	for i in 6:
 		var p := GPUParticles3D.new()
 		p.top_level = true
 		p.amount = 36
@@ -710,6 +785,7 @@ func _refresh_rivers(cp: Vector3) -> void:
 	var ps: Array = res[1]
 	var keep := {}
 	_falls.clear()
+	_cliffs.clear()
 	_springs.clear()
 	for rv in rs:
 		var id: int = rv["id"]
@@ -722,6 +798,13 @@ func _refresh_rivers(cp: Vector3) -> void:
 			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			add_child(mi)
 			_river_nodes[id] = mi
+			var cl: Array = []
+			for c in rv["cliffs"]:
+				cl.append_array(_make_cliff_nodes(c))
+			_cliff_nodes[id] = cl
+		for c in rv["cliffs"]:
+			if Vector2(float(c[0]) - cp.x, float(c[2]) - cp.z).length() < 170.0:
+				_cliffs.append([float(c[3]), float(c[4]), float(c[5]), float(c[7]), float(c[6])])
 		for f in rv["falls"]:
 			var fv: Vector4 = f
 			if Vector2(fv.x - cp.x, fv.z - cp.z).length() < 160.0:
@@ -730,6 +813,9 @@ func _refresh_rivers(cp: Vector3) -> void:
 		if not keep.has(id):
 			(_river_nodes[id] as Node).queue_free()
 			_river_nodes.erase(id)
+			for cn in _cliff_nodes.get(id, []):
+				(cn as Node).queue_free()
+			_cliff_nodes.erase(id)
 	var pkeep := {}
 	for pd in ps:
 		var key := "%d,%d" % [int(pd["x"]), int(pd["z"])]
@@ -752,17 +838,29 @@ func _refresh_rivers(cp: Vector3) -> void:
 
 
 func _place_particles(cp: Vector3) -> void:
-	_falls.sort_custom(func(a: Vector4, b: Vector4) -> bool:
-		return Vector2(a.x - cp.x, a.z - cp.z).length() < Vector2(b.x - cp.x, b.z - cp.z).length())
-	for i in _mist.size():
-		var p := _mist[i] as GPUParticles3D
-		if waterfall_mist and i < _falls.size():
-			var f: Vector4 = _falls[i]
-			p.global_position = Vector3(f.x, f.y + 0.4 + water_rise, f.z)
-			(p.process_material as ParticleProcessMaterial).initial_velocity_max = clampf(1.5 + f.w * 0.5, 2.0, 6.0)
-			p.emitting = true
-		else:
-			p.emitting = false
+	_cliffs.sort_custom(func(a: Array, b: Array) -> bool:
+		return Vector2(a[0] - cp.x, a[2] - cp.z).length() < Vector2(b[0] - cp.x, b[2] - cp.z).length())
+	# big falls get two clouds of mist (one low in the spray, one drifting up the face), small falls one
+	var slot := 0
+	for c in _cliffs:
+		if slot >= _mist.size():
+			break
+		var drop: float = c[3]
+		var hw: float = c[4]
+		var wide := hw * 0.9 + 0.6
+		for k in (2 if drop >= 6.0 and slot + 1 < _mist.size() else 1):
+			var p := _mist[slot] as GPUParticles3D
+			var pm := p.process_material as ParticleProcessMaterial
+			var up := 0.0 if k == 0 else clampf(drop * 0.35, 1.5, 6.0)
+			p.global_position = Vector3(c[0], c[1] + 0.4 + up + water_rise, c[2])
+			pm.emission_box_extents = Vector3(wide, 0.3, wide)
+			pm.initial_velocity_max = clampf(1.5 + drop * 0.6, 2.5, 7.5)
+			pm.scale_max = clampf(1.4 + drop * 0.18, 1.8, 4.5)
+			p.amount = 36
+			p.emitting = waterfall_mist
+			slot += 1
+	for i in range(slot, _mist.size()):
+		(_mist[i] as GPUParticles3D).emitting = false
 	_springs.sort_custom(func(a: Vector3, b: Vector3) -> bool:
 		return Vector2(a.x - cp.x, a.z - cp.z).length() < Vector2(b.x - cp.x, b.z - cp.z).length())
 	for i in _bubbles.size():
@@ -784,6 +882,9 @@ func _ribbon_mesh(rv: Dictionary) -> ArrayMesh:
 	var hws: PackedFloat32Array = rv["hw"]
 	var sts: PackedFloat32Array = rv["steep"]
 	var n := xs.size()
+	var skip := {}
+	for c in rv["cliffs"]:
+		skip[int(c[8])] = true                          # the waterfall sheet is drawn separately
 	var verts := PackedVector3Array()
 	var norms := PackedVector3Array()
 	var uvs := PackedVector2Array()
@@ -816,7 +917,8 @@ func _ribbon_mesh(rv: Dictionary) -> ArrayMesh:
 		if i < n - 1:
 			dist += Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length()
 			var a := i * 2
-			idx.append_array(PackedInt32Array([a, a + 1, a + 2, a + 1, a + 3, a + 2]))
+			if not skip.has(i):
+				idx.append_array(PackedInt32Array([a, a + 1, a + 2, a + 1, a + 3, a + 2]))
 	var arr := []
 	arr.resize(Mesh.ARRAY_MAX)
 	arr[Mesh.ARRAY_VERTEX] = verts
@@ -865,3 +967,119 @@ func _disc_mesh(pd: Dictionary) -> ArrayMesh:
 	var m := ArrayMesh.new()
 	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
 	return m
+
+
+## One waterfall: a sheet of falling water drawn along the ground face (hugging it on a small fall, leaving it in an arc on a big
+## one, so the cliff always stays behind the water), and a pool of foam where it lands. c = [lip x, lip y, lip z, foot x, foot y, foot z, half width, drop, index].
+func _make_cliff_nodes(c: Array) -> Array:
+	var out: Array = []
+	var lip := Vector2(c[0], c[2])
+	var foot := Vector2(c[3], c[5])
+	var ly: float = c[1]
+	var fy: float = c[4]
+	var hw: float = float(c[6])
+	var drop: float = ly - fy
+	if drop < 0.5:
+		return out
+	var d := (foot - lip)
+	if d.length() < 0.05:
+		d = Vector2(1, 0)
+	d = d.normalized()
+	var nr := Vector2(-d.y, d.x)
+	# ground height along the line of the fall, a little upstream of the lip to well below the foot
+	var s0 := -1.2
+	var s1 := (foot - lip).length() + 2.2
+	var ss := PackedFloat32Array()
+	var gs := PackedFloat32Array()
+	var s := s0
+	while s <= s1:
+		var q := lip + d * s
+		ss.append(s)
+		gs.append(float(terrain.call("height_at", q.x, q.y)))
+		s += 0.25
+	var big := drop >= 6.0
+	var rows := clampi(int(drop * 2.0), 8, 30)
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var cols := PackedColorArray()
+	var idx := PackedInt32Array()
+	var cols_n := 5
+	var prev_s := 0.0
+	for r in rows + 1:
+		var t := float(r) / float(rows)
+		var y := ly - drop * t
+		# where the ground surface is at this height (first place along the line where it has dropped to y)
+		var xg := s1
+		for i in range(1, ss.size()):
+			if gs[i] <= y + 0.12 and ss[i] >= -0.3:
+				var g0 := gs[i - 1]
+				var g1 := gs[i]
+				var f := 0.0 if absf(g0 - g1) < 0.001 else clampf((g0 - y - 0.12) / (g0 - g1), 0.0, 1.0)
+				xg = lerpf(ss[i - 1], ss[i], f)
+				break
+		var gap := 0.28
+		if big:
+			gap += 0.4 + clampf(sqrt(drop * t) * 0.34, 0.0, 1.5) * smoothstep(0.0, 0.25, t)
+		else:
+			gap += 0.08
+		var sx := maxf(xg, prev_s - 0.05) + gap if r > 0 else 0.0
+		prev_s = sx - gap if r > 0 else 0.0
+		var w := hw + 0.5 + (hw * 0.18 * t if big else 0.0)
+		var along := drop * t
+		for k in cols_n:
+			var u := lerpf(-1.0, 1.0, float(k) / float(cols_n - 1))
+			var q := lip + d * sx + nr * (u * w)
+			verts.append(Vector3(q.x, y + water_rise, q.y))
+			norms.append(Vector3(d.x, 0.35, d.y).normalized())
+			uvs.append(Vector2(u, along))
+			cols.append(Color.WHITE)
+		if r > 0:
+			for k in cols_n - 1:
+				var a := (r - 1) * cols_n + k
+				var b := r * cols_n + k
+				idx.append_array(PackedInt32Array([a, a + 1, b, a + 1, b + 1, b]))
+	var arr := []
+	arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = verts
+	arr[Mesh.ARRAY_NORMAL] = norms
+	arr[Mesh.ARRAY_TEX_UV] = uvs
+	arr[Mesh.ARRAY_COLOR] = cols
+	arr[Mesh.ARRAY_INDEX] = idx
+	var m := ArrayMesh.new()
+	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	var mi := MeshInstance3D.new()
+	mi.mesh = m
+	mi.material_override = _fall_big_mat if big else _fall_mat
+	mi.top_level = true
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
+	out.append(mi)
+	# the foam pool where the water lands
+	var fr := hw * 1.7 + 2.0 + (drop * 0.12 if big else 0.0)
+	var fm := ArrayMesh.new()
+	var fv := PackedVector3Array()
+	var fu := PackedVector2Array()
+	var fi := PackedInt32Array()
+	fv.append(Vector3(foot.x, fy + 0.07, foot.y))
+	fu.append(Vector2.ZERO)
+	for i in 24:
+		var a2 := TAU * float(i) / 24.0
+		var off := Vector2(cos(a2), sin(a2))
+		fv.append(Vector3(foot.x + off.x * fr, fy + 0.07, foot.y + off.y * fr))
+		fu.append(off * 1.0)
+		fi.append_array(PackedInt32Array([0, 1 + i, 1 + (i + 1) % 24]))
+	var farr := []
+	farr.resize(Mesh.ARRAY_MAX)
+	farr[Mesh.ARRAY_VERTEX] = fv
+	farr[Mesh.ARRAY_TEX_UV] = fu
+	farr[Mesh.ARRAY_INDEX] = fi
+	fm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, farr)
+	var fmi := MeshInstance3D.new()
+	fmi.mesh = fm
+	fmi.material_override = _foam_mat
+	fmi.top_level = true
+	fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(fmi)
+	out.append(fmi)
+	return out

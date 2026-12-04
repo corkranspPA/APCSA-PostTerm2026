@@ -65,7 +65,7 @@ var look_target := Vector3.ZERO           # world position of whoever shot it
 @export var attack_hit_radius := 3.0     # CHANGED (was 1.8): how close the player must be during the lunge to get hit
 @export var attack_knockback := 9.0
 
-@export var sprint_speed := 8.0          # NEW: speed when it is running at you from far away
+@export var sprint_speed := 10.0          # NEW: speed when it is running at you from far away
 @export var sprint_min_distance := 0.0    # sprint while you are further than this (0 = he sprints all the way in and never slows down)
 @export var hunt_time := 5.0              # NEW: how long he keeps tracking you after you get away (he runs at wherever you are, even without seeing you)
 @export var swipe_hit_time := 0.4         # NEW: how far through the swipe (0-1) the claws land
@@ -196,6 +196,35 @@ var last_known_position: Vector3 = Vector3.ZERO
 var can_see_player := false
 
 # =========================
+# ENEMY TYPES AND VARIATION (add a new enemy by adding one entry here, no new code)
+# =========================
+@export_group("Enemy types and variation")
+@export var enemy_type := "goblin"                  # which entry of ENEMY_TYPES (or extra_types) this enemy is
+@export var randomize_stats := true                 # every enemy rolls slightly different stats, and its size follows them
+@export_range(0.0, 0.6) var stat_variation := 0.15  # 0.15 = health, damage, speed and size differ by up to about 15 % either way
+@export var size_follows_stats := true              # stronger = bigger and slower, weaker = smaller and quicker
+@export var stat_seed := 0                          # 0 = a different roll every time, anything else = the same enemy every time (spawners set this)
+@export var extra_types := {}                       # more types, same layout as ENEMY_TYPES; use this (or the inspector) to add enemies without touching the script
+
+## Every number is a multiplier on this enemy's normal stats (the exported values above), so 1.0 = unchanged.
+##   size           how big the enemy is (also scales its hit box, reach and knockback)
+##   health, damage, speed, attack_speed (sprint + swim follow speed)
+##   tint           colour multiplied over the model; albedo: path to another colour image for the model
+##   model          another model with the same skeleton (res://...glb); model_height: its height in metres
+##   groups         extra groups the enemy joins (e.g. "boss")
+const ENEMY_TYPES := {
+	"goblin":       {},
+	"goblin_runt":  {"size": 0.75, "health": 0.55, "damage": 0.7, "speed": 1.2},
+	"goblin_brute": {"size": 1.35, "health": 2.2, "damage": 1.6, "speed": 0.8, "tint": Color(0.85, 0.95, 0.8)},
+	"goblin_chief": {"size": 1.55, "health": 3.5, "damage": 2.0, "speed": 0.85, "tint": Color(0.8, 0.75, 0.7), "groups": ["boss"]},
+}
+var variant_size := 1.0                              # the final size multiplier this enemy rolled (1.0 = normal)
+var _type_tint := Color.WHITE
+var _type_albedo := ""
+var _model_height := 1.41
+static var _tint_mats := {}
+
+# =========================
 # GOBLIN MODEL (replaces the old blob; walks, runs, claws, flinches and falls over by moving the rig's bones from code)
 # =========================
 @export_group("Goblin model")
@@ -230,7 +259,6 @@ var can_see_player := false
 @export var goblin_arms_still := true               # arms rest at his sides and don't move (except for the claw swipe)
 @export var goblin_squash_strength := 0.3          # how much of the old jelly squash-and-stretch is kept (0 = none)
 
-const _GOBLIN_HEIGHT := 1.41                       # the goblin's height in its own file (metres)
 static var _goblin_mat_shared: BaseMaterial3D = null
 
 var _model_pivot: Node3D = null                    # feet-level pivot: lean, squash, and the death fall
@@ -286,6 +314,7 @@ var _g_fall_sign := 1.0
 func _ready() -> void:
 	# The player's slam + wall-cling code look for this group.
 	add_to_group("enemy")
+	_apply_variant()
 
 	await get_tree().process_frame
 	player = get_tree().get_first_node_in_group("player")
@@ -1244,7 +1273,7 @@ func _setup_goblin() -> void:
 	var height: float = cap.height if cap else 1.8
 	var col_pos: Vector3 = $CollisionShape3D.position
 	_feet_local = Vector3(col_pos.x, col_pos.y - height * 0.5, col_pos.z)
-	_model_scale = height * goblin_height_scale / _GOBLIN_HEIGHT
+	_model_scale = height * goblin_height_scale / _model_height
 
 	_model_pivot = Node3D.new()
 	_model_pivot.name = "GoblinPivot"
@@ -1867,7 +1896,7 @@ func _goblin_animate(delta: float) -> void:
 		_model_pivot.rotation.z = lerpf(_model_pivot.rotation.z, 0.0, swm)
 	var sway := cos(ph) * (0.02 + 0.08 * k) * runk                  # weight rolls onto the planted foot
 	var idle_sway := sin(_g_idle * 0.8) * 0.012 * (1.0 - m)
-	_model_pivot.position = _feet_local + Vector3(sway + idle_sway, drop + rise_run - imp * (0.03 + 0.05 * k + 0.04 * sp) + swm * (0.7 * _model_scale * _GOBLIN_HEIGHT - swim_back_depth - 0.1) + swm * sin(TAU * _swim_t * 2.0) * 0.015, 0.0)
+	_model_pivot.position = _feet_local + Vector3(sway + idle_sway, drop + rise_run - imp * (0.03 + 0.05 * k + 0.04 * sp) + swm * (0.7 * _model_scale * _model_height - swim_back_depth - 0.1) + swm * sin(TAU * _swim_t * 2.0) * 0.015, 0.0)
 
 
 ## Death: the goblin goes limp and falls over backwards (if it was shot from the front) or forwards, then fades like the old corpse did.
@@ -2073,3 +2102,107 @@ func _goblin_reset() -> void:
 		_goblin_mi.transparency = 0.0
 		_goblin_mi.material_overlay = null
 	_goblin_animate(0.0)
+
+
+## Rolls this enemy's type and stats: multipliers from its type, plus a small random spread that is tied to its size (a bigger roll
+## means more health and damage and a slower, heavier enemy; a smaller roll means a quicker, weaker one).
+func _apply_variant() -> void:
+	var types: Dictionary = ENEMY_TYPES.duplicate()
+	types.merge(extra_types, true)
+	var t: Dictionary = types.get(enemy_type, {})
+	if not types.has(enemy_type):
+		push_warning("enemy: unknown enemy_type '%s', using a plain goblin." % enemy_type)
+	var rng := RandomNumberGenerator.new()
+	if stat_seed != 0:
+		rng.seed = stat_seed
+	else:
+		rng.randomize()
+	var r := 0.0                                       # -1 .. 1, bell shaped: how big and strong this one is
+	var n_hp := 0.0
+	var n_dmg := 0.0
+	var n_spd := 0.0
+	if randomize_stats:
+		r = clampf((rng.randf() + rng.randf() + rng.randf()) / 1.5 - 1.0, -1.0, 1.0)
+		n_hp = rng.randf_range(-1.0, 1.0)
+		n_dmg = rng.randf_range(-1.0, 1.0)
+		n_spd = rng.randf_range(-1.0, 1.0)
+	var v := stat_variation
+	var k := 1.0 if size_follows_stats else 0.0
+	var f_size := float(t.get("size", 1.0)) * (1.0 + r * v * 1.3 * k)
+	var f_hp := float(t.get("health", 1.0)) * (1.0 + (r * k * 1.0 + n_hp * 0.5) * v * 1.4)
+	var f_dmg := float(t.get("damage", 1.0)) * (1.0 + (r * k * 0.8 + n_dmg * 0.6) * v)
+	var f_spd := float(t.get("speed", 1.0)) * (1.0 + (-r * k * 0.5 + n_spd * 0.5) * v)
+	var f_atk := float(t.get("attack_speed", 1.0))
+	variant_size = f_size
+
+	max_health *= f_hp
+	health = max_health
+	attack_damage *= f_dmg
+	move_speed *= f_spd
+	sprint_speed *= f_spd
+	swim_speed *= f_spd
+	attack_range *= lerpf(1.0, f_size, 0.8)
+	attack_hit_radius *= lerpf(1.0, f_size, 0.8)
+	attack_knockback *= lerpf(1.0, f_size, 0.6)
+	attack_lunge_speed *= f_spd
+	if f_atk != 1.0:
+		attack_recover /= f_atk
+		attack_cooldown /= f_atk
+	detection_radius *= lerpf(1.0, f_size, 0.4)
+	_type_tint = t.get("tint", Color.WHITE)
+	_type_albedo = String(t.get("albedo", ""))
+	if t.has("model"):
+		goblin_scene_path = String(t["model"])
+	_model_height = float(t.get("model_height", _model_height))
+	for g in t.get("groups", []):
+		add_to_group(String(g))
+
+	if absf(f_size - 1.0) > 0.001:
+		_resize_body(f_size)
+
+
+## Makes the collision capsule and the hit boxes bigger or smaller around the feet (the goblin model sizes itself from the capsule).
+func _resize_body(sz: float) -> void:
+	var cs := get_node_or_null("CollisionShape3D") as CollisionShape3D
+	if cs == null:
+		return
+	var feet_y := cs.position.y
+	if cs.shape is CapsuleShape3D:
+		var cap := (cs.shape as CapsuleShape3D).duplicate() as CapsuleShape3D     # shapes are shared between enemies, so each one gets its own
+		feet_y = cs.position.y - cap.height * 0.5
+		cap.height *= sz
+		cap.radius *= sz
+		cs.shape = cap
+		cs.position.y = feet_y + cap.height * 0.5
+	var fb := get_node_or_null("Facebox") as Node3D
+	if fb != null:
+		for c in fb.get_children():
+			if c is CollisionShape3D:
+				var cc := c as CollisionShape3D
+				cc.shape = cc.shape.duplicate()
+				var body_pos: Vector3 = fb.position + cc.position                 # where the box sits on the body
+				var scaled := Vector3(body_pos.x, feet_y + (body_pos.y - feet_y) * sz, body_pos.z)
+				cc.position = scaled - fb.position
+				if cc.shape is BoxShape3D:
+					(cc.shape as BoxShape3D).size *= sz
+				elif cc.shape is SphereShape3D:
+					(cc.shape as SphereShape3D).radius *= sz
+				elif cc.shape is CapsuleShape3D:
+					(cc.shape as CapsuleShape3D).radius *= sz
+					(cc.shape as CapsuleShape3D).height *= sz
+
+
+## The goblin's material for this type: the shared one, or a tinted / re-coloured copy that is made once and shared by the type.
+func _type_material(base: BaseMaterial3D) -> BaseMaterial3D:
+	if _type_tint == Color.WHITE and _type_albedo == "":
+		return base
+	var key := "%s|%s" % [_type_tint.to_html(), _type_albedo]
+	if not _tint_mats.has(key):
+		var m := base.duplicate() as BaseMaterial3D
+		m.albedo_color = _type_tint
+		if _type_albedo != "":
+			var tex := _goblin_load_tex(_type_albedo)
+			if tex != null:
+				m.albedo_texture = tex
+		_tint_mats[key] = m
+	return _tint_mats[key]

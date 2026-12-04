@@ -18,6 +18,8 @@ extends Node3D
 @export var straw_scene: PackedScene
 @export var campfire_scene: PackedScene
 @export var wall_scene: PackedScene
+@export var rocks_scene: PackedScene                     # the campfire's stones (leave empty to load rocks.glb)
+@export var log_scene: PackedScene                       # the campfire's logs and the log seats round it (leave empty to load log.glb)
 @export_group("Distances")
 @export var build_distance := 320.0                    # a camp (and its goblins) exists only while you are this close
 @export var remove_distance := 400.0                   # ...and is removed again once you are further than this
@@ -32,6 +34,8 @@ extends Node3D
 @export var goblins_small := Vector2i(2, 3)            # goblins in a small / medium / large camp (min, max)
 @export var goblins_medium := Vector2i(4, 5)
 @export var goblins_large := Vector2i(6, 7)
+@export var type_weights := {"goblin": 0.78, "goblin_runt": 0.14, "goblin_brute": 0.08}   # enemy types in a camp (names from enemy.gd's ENEMY_TYPES)
+@export var chief_type := "goblin_chief"                 # a large camp has one of these; a medium camp sometimes has a brute (set to "" for none)
 @export var leash := 70.0                              # a goblin that chases you this far from its camp gives up and goes home
 @export var camp_respawn_time := 600.0                 # seconds before a goblin you killed is back at its camp
 
@@ -47,6 +51,8 @@ var _straw: PackedScene
 var _fire: PackedScene
 var _wall: PackedScene
 var _enemy: PackedScene
+var _warned_enemy := false
+var _retry := 0.0
 var _enemy_node: Node3D
 var _active := {}                                      # camp key -> {root, goblins, lights, site}
 var _dead := {}                                        # camp key -> {goblin index: time it comes back}
@@ -59,6 +65,9 @@ var _bark: StandardMaterial3D
 var _fire_mat: StandardMaterial3D
 var _smoke_mat: StandardMaterial3D
 var _stone_mat: StandardMaterial3D
+var _rock_parts: Array = []                           # [{mesh, aabb}] from rocks.glb
+var _log_part: Mesh = null
+var _log_box := AABB()
 var _log_mesh: ArrayMesh
 var _rail_mesh: BoxMesh
 
@@ -69,6 +78,7 @@ func _ready() -> void:
 	_straw = _pick(straw_scene, _STRAW_PATHS)
 	_fire = _pick(campfire_scene, _FIRE_PATHS)
 	_wall = _pick(wall_scene, _WALL_PATHS)
+	_load_fire_models()
 	_make_resources()
 	_resolve_enemy.call_deferred()
 
@@ -79,16 +89,56 @@ func _pick(slot: PackedScene, paths: Array) -> PackedScene:
 	for p in paths:
 		if ResourceLoader.exists(p):
 			return load(p) as PackedScene
+	# not in the project root: look through every folder for a file with the same name
+	for p in paths:
+		var found := _find_file("res://", String(p).get_file(), 0)
+		if found != "":
+			return load(found) as PackedScene
+	if paths.size() > 0:
+		push_warning("goblin_camps: could not find %s anywhere in the project; using the built-in stand-in or skipping it" % String(paths[0]).get_file())
 	return null
+
+
+func _find_file(dir_path: String, file_name: String, depth: int) -> String:
+	if depth > 6:
+		return ""
+	var d := DirAccess.open(dir_path)
+	if d == null:
+		return ""
+	for f in d.get_files():
+		var n := f.trim_suffix(".import")
+		if n.to_lower() == file_name.to_lower():
+			return dir_path.path_join(n)
+	for sub in d.get_directories():
+		if sub.begins_with("."):
+			continue
+		var r := _find_file(dir_path.path_join(sub), file_name, depth + 1)
+		if r != "":
+			return r
+	return ""
 
 
 func _resolve_enemy() -> void:
 	if enemy_scene != null:
 		_enemy = enemy_scene
 		return
+	for sp in get_tree().get_nodes_in_group("enemy_spawner"):
+		if sp.get("_template") != null:
+			_enemy = sp.get("_template") as PackedScene
+			return
+		if sp.get("_template_node") != null:
+			_enemy_node = (sp.get("_template_node") as Node3D).duplicate() as Node3D
+			return
 	var e := get_tree().get_first_node_in_group("enemy")
 	if e == null:
-		push_warning("goblin_camps: no enemy_scene set and no enemy in the scene to copy; camps will have no goblins")
+		for n in ["enemy.tscn", "goblin.tscn", "Enemy.tscn", "Goblin.tscn"]:
+			var found := _find_file("res://", n, 0)
+			if found != "":
+				_enemy = load(found) as PackedScene
+				return
+		if not _warned_enemy:
+			_warned_enemy = true
+			push_warning("goblin_camps: no enemy_scene set and no enemy found to copy; camps will have no goblins. Set enemy_scene in the inspector.")
 		return
 	if e.scene_file_path != "":
 		_enemy = load(e.scene_file_path) as PackedScene
@@ -98,6 +148,11 @@ func _resolve_enemy() -> void:
 
 func _process(delta: float) -> void:
 	_t += delta
+	if _enemy == null and _enemy_node == null:
+		_retry += delta
+		if _retry > 1.0:
+			_retry = 0.0
+			_resolve_enemy()
 	for k in _active:
 		var d: Dictionary = _active[k]
 		for li in d["lights"]:
@@ -278,6 +333,9 @@ func _build(key: Vector2i, site: PackedFloat32Array) -> void:
 			continue
 		g.set("auto_respawn", false)
 		g.set("leash_radius", leash)
+		if g.get("enemy_type") != null:
+			g.set("enemy_type", _camp_type(rng, i, int(site[4])))
+			g.set("stat_seed", int(rng.randi() | 1))
 		root.add_child(g)
 		var wp := root.to_global(Vector3(gp.x, 0.8, gp.y))
 		g.global_position = wp
@@ -409,44 +467,10 @@ func _make_campfire() -> Node3D:
 		m.position = Vector3(-ab.get_center().x * sc, -ab.position.y * sc, -ab.get_center().z * sc)
 		fire.add_child(m)
 	else:
-		for i in 9:
-			var a := TAU * float(i) / 9.0
-			var st := MeshInstance3D.new()
-			var sm := SphereMesh.new()
-			sm.radius = 0.2
-			sm.height = 0.3
-			sm.radial_segments = 8
-			sm.rings = 4
-			st.mesh = sm
-			st.material_override = _stone_mat
-			st.position = Vector3(cos(a) * 0.75, 0.1, sin(a) * 0.75)
-			st.scale = Vector3(1.0 + 0.3 * sin(a * 3.0), 0.8, 0.9)
-			fire.add_child(st)
-		for i in 4:
-			var lg := MeshInstance3D.new()
-			var cm := CylinderMesh.new()
-			cm.top_radius = 0.09
-			cm.bottom_radius = 0.1
-			cm.height = 1.1
-			cm.radial_segments = 6
-			lg.mesh = cm
-			lg.material_override = _bark
-			var a2 := TAU * float(i) / 4.0 + 0.4
-			lg.position = Vector3(cos(a2) * 0.18, 0.2, sin(a2) * 0.18)
-			lg.rotation = Vector3(0.0, -a2, deg_to_rad(72.0))
-			fire.add_child(lg)
-		var ash := MeshInstance3D.new()
-		var dm := CylinderMesh.new()
-		dm.top_radius = 0.6
-		dm.bottom_radius = 0.65
-		dm.height = 0.05
-		ash.mesh = dm
-		var am := StandardMaterial3D.new()
-		am.albedo_color = Color(0.05, 0.04, 0.035)
-		am.roughness = 1.0
-		ash.material_override = am
-		ash.position = Vector3(0, 0.03, 0)
-		fire.add_child(ash)
+		if not _rock_parts.is_empty():
+			_build_model_fire(fire)
+		else:
+			_build_basic_fire(fire)
 	fire.add_child(_particles(28, 0.95, Vector3(0, 0.25, 0), 0.28, Vector3(0, 1, 0), 18.0, 0.7, 1.5, Vector3(0, 1.4, 0), 0.7, 1.4, _fx_ramp_fire, _fire_mat, 1.0))
 	fire.add_child(_particles(12, 3.6, Vector3(0, 0.9, 0), 0.25, Vector3(0, 1, 0), 14.0, 0.8, 1.4, Vector3(0.25, 0.3, 0.1), 1.2, 2.6, _fx_ramp_smoke, _smoke_mat, 1.6))
 	fire.add_child(_particles(7, 1.7, Vector3(0, 0.5, 0), 0.2, Vector3(0, 1, 0), 40.0, 1.2, 2.6, Vector3(0, -0.8, 0), 0.07, 0.14, _fx_ramp_fire, _fire_mat, 0.2))
@@ -614,3 +638,138 @@ func _hide_vfx(n: Node) -> void:
 			(node as Node3D).visible = false
 		for c in node.get_children():
 			stack.append(c)
+
+
+func _camp_type(rng: RandomNumberGenerator, i: int, kind: int) -> String:
+	if i == 0 and kind == 2 and chief_type != "":
+		return chief_type
+	if i == 0 and kind == 1 and rng.randf() < 0.5:
+		return "goblin_brute"
+	var total := 0.0
+	for k in type_weights:
+		total += float(type_weights[k])
+	var r := rng.randf() * total
+	for k in type_weights:
+		r -= float(type_weights[k])
+		if r <= 0.0:
+			return String(k)
+	return "goblin"
+
+
+func _load_fire_models() -> void:
+	var rs := _pick(rocks_scene, ["res://rocks.glb"])
+	if rs != null:
+		var inst := rs.instantiate()
+		for m in inst.find_children("*", "MeshInstance3D", true, false):
+			var mi := m as MeshInstance3D
+			if mi.mesh != null:
+				_rock_parts.append({"mesh": mi.mesh, "aabb": mi.mesh.get_aabb()})
+		inst.free()
+	var ls := _pick(log_scene, ["res://log.glb"])
+	if ls != null:
+		var inst := ls.instantiate()
+		for m in inst.find_children("*", "MeshInstance3D", true, false):
+			var mi := m as MeshInstance3D
+			if mi.mesh != null:
+				_log_part = mi.mesh
+				_log_box = mi.mesh.get_aabb()
+				break
+		inst.free()
+
+
+## A mesh with its middle at the origin, so it can be turned and placed by its centre.
+func _centred(mesh: Mesh, box: AABB, sc: float) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.scale = Vector3.ONE * sc
+	mi.position = -box.get_center() * sc
+	return mi
+
+
+## The campfire built from your own models: a ring of rocks.glb stones round a heap of log.glb logs on a bed of ash.
+func _build_model_fire(fire: Node3D) -> void:
+	var n := 10
+	for i in n:
+		var a := TAU * float(i) / float(n)
+		var part: Dictionary = _rock_parts[(i * 3) % _rock_parts.size()]
+		var box: AABB = part["aabb"]
+		var sc := 1.5 / maxf(maxf(box.size.x, box.size.z), 0.01) * 0.55         # each stone is about 0.8 m across
+		var pivot := Node3D.new()
+		pivot.position = Vector3(cos(a) * 0.82, -box.position.y * sc * 0.65 + 0.0, sin(a) * 0.82)
+		pivot.rotation.y = -a + 0.4 * sin(float(i) * 2.3)
+		var mi := MeshInstance3D.new()
+		mi.mesh = part["mesh"] as Mesh
+		mi.scale = Vector3(sc, sc * (0.9 + 0.2 * sin(float(i))), sc)
+		pivot.add_child(mi)
+		fire.add_child(pivot)
+	var ash := MeshInstance3D.new()
+	var dm := CylinderMesh.new()
+	dm.top_radius = 0.62
+	dm.bottom_radius = 0.66
+	dm.height = 0.05
+	ash.mesh = dm
+	var am := StandardMaterial3D.new()
+	am.albedo_color = Color(0.05, 0.04, 0.035)
+	am.roughness = 1.0
+	ash.material_override = am
+	ash.position = Vector3(0, 0.03, 0)
+	fire.add_child(ash)
+	if _log_part != null:
+		var lsc := 2.4                                     # the log model is small: this makes it about 1.1 m long
+		for i in 5:
+			var a := TAU * float(i) / 5.0 + 0.3
+			var dirv := Vector3(-cos(a) * 0.7, 0.45, -sin(a) * 0.7).normalized()      # from the outer end up toward the middle
+			var pivot := Node3D.new()
+			pivot.position = Vector3(cos(a) * 0.4, 0.3, sin(a) * 0.4)
+			pivot.basis = Basis.looking_at(dirv, Vector3.UP)
+			pivot.add_child(_centred(_log_part, _log_box, lsc))
+			fire.add_child(pivot)
+		# log seats lying round the fire
+		for i in 3:
+			var a := TAU * float(i) / 3.0 + 1.0
+			var pivot := Node3D.new()
+			pivot.position = Vector3(cos(a) * 2.3, _log_box.size.y * lsc * 0.8 * 0.5, sin(a) * 2.3)
+			pivot.rotation.y = -a + PI * 0.5
+			pivot.add_child(_centred(_log_part, _log_box, lsc * 1.4))
+			fire.add_child(pivot)
+
+
+func _build_basic_fire(fire: Node3D) -> void:
+	for i in 9:
+		var a := TAU * float(i) / 9.0
+		var st := MeshInstance3D.new()
+		var sm := SphereMesh.new()
+		sm.radius = 0.2
+		sm.height = 0.3
+		sm.radial_segments = 8
+		sm.rings = 4
+		st.mesh = sm
+		st.material_override = _stone_mat
+		st.position = Vector3(cos(a) * 0.75, 0.1, sin(a) * 0.75)
+		st.scale = Vector3(1.0 + 0.3 * sin(a * 3.0), 0.8, 0.9)
+		fire.add_child(st)
+	for i in 4:
+		var lg := MeshInstance3D.new()
+		var cm := CylinderMesh.new()
+		cm.top_radius = 0.09
+		cm.bottom_radius = 0.1
+		cm.height = 1.1
+		cm.radial_segments = 6
+		lg.mesh = cm
+		lg.material_override = _bark
+		var a2 := TAU * float(i) / 4.0 + 0.4
+		lg.position = Vector3(cos(a2) * 0.18, 0.2, sin(a2) * 0.18)
+		lg.rotation = Vector3(0.0, -a2, deg_to_rad(72.0))
+		fire.add_child(lg)
+	var ash := MeshInstance3D.new()
+	var dm := CylinderMesh.new()
+	dm.top_radius = 0.6
+	dm.bottom_radius = 0.65
+	dm.height = 0.05
+	ash.mesh = dm
+	var am := StandardMaterial3D.new()
+	am.albedo_color = Color(0.05, 0.04, 0.035)
+	am.roughness = 1.0
+	ash.material_override = am
+	ash.position = Vector3(0, 0.03, 0)
+	fire.add_child(ash)

@@ -255,6 +255,7 @@ var _audio_built := false
 # START
 # =====================================================================================================
 func _ready() -> void:
+	add_to_group("weather")
 	process_priority = 100                      # runs after the sky script each frame, so it can dim and tint what that script just set
 	_rng.randomize()
 	_noise.seed = _rng.randi()
@@ -1362,6 +1363,14 @@ func strike_lightning(target: Vector3 = Vector3.ZERO, near_player: bool = false)
 	if hit_i >= 0 and storm_damage_trees:
 		var dirv := Vector3(_rng.randf_range(-1, 1), 0, _rng.randf_range(-1, 1)).normalized()
 		_fell_tree(hit_key, hit_i, dirv, false, true)
+	# lightning starts fires (world_hazards.gd): a struck tree always, bare ground now and then (never in heavy rain)
+	var wf := get_tree().get_first_node_in_group("wildfire")
+	if wf != null and wf.has_method("ignite"):
+		if hit_i >= 0:
+			wf.call("ignite", target, 1.2, true)
+		elif _rng.randf() < 0.5 * (1.0 - clampf(float(_cur["rain"]), 0.0, 0.8)):
+			wf.call("ignite", target, 0.8, true)
+	elif hit_i >= 0 and storm_damage_trees:
 		_make_fire(target, 25.0)
 	# damage in a ring around the strike
 	var R := lightning_damage_radius

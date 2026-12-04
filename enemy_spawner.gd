@@ -16,6 +16,7 @@ extends Node
 @export var min_start_distance := 110.0                # no goblins this close to the world origin / your start
 @export var respawn_after_death := 240.0               # seconds a killed goblin's spot stays empty
 @export var max_spawns_per_check := 2                  # keeps the game smooth: at most this many goblins are created at once
+@export var type_weights := {"goblin": 0.72, "goblin_runt": 0.16, "goblin_brute": 0.12}   # which enemy types appear and how often (names from enemy.gd's ENEMY_TYPES)
 @export var world_seed := 0                            # 0 = different spots every time you play; any other number = the same spots
 
 var _template: PackedScene
@@ -27,6 +28,7 @@ var _seed := 0
 
 
 func _ready() -> void:
+	add_to_group("enemy_spawner")
 	_seed = world_seed if world_seed != 0 else randi()
 	_resolve.call_deferred()
 
@@ -117,6 +119,11 @@ func _try_spawn(key: Vector2i, x: float, z: float, yaw: float, p: Node3D, t: Nod
 		e = _template_node.duplicate() as Node3D
 	if e.get("auto_respawn") != null:
 		e.set("auto_respawn", false)                    # it is removed after it dies, not revived where it started
+	var trng := RandomNumberGenerator.new()
+	trng.seed = hash(key) ^ int(Time.get_ticks_msec())
+	if e.get("enemy_type") != null:
+		e.set("enemy_type", _pick_type(trng))
+		e.set("stat_seed", int(trng.randi() | 1))
 	get_parent().add_child(e)
 	e.global_position = (hit["position"] as Vector3) + Vector3(0.0, 0.4, 0.0)
 	e.rotation.y = yaw
@@ -139,3 +146,15 @@ func _get_terrain() -> Node:
 			terrain = n
 			break
 	return terrain
+
+
+func _pick_type(rng: RandomNumberGenerator) -> String:
+	var total := 0.0
+	for k in type_weights:
+		total += float(type_weights[k])
+	var r := rng.randf() * total
+	for k in type_weights:
+		r -= float(type_weights[k])
+		if r <= 0.0:
+			return String(k)
+	return "goblin"
