@@ -26,6 +26,11 @@ extends Node3D
 @export var fire_damage := 14.0                           # health per second to anything standing in the flames
 @export var rain_puts_out := true
 @export var scorch_marks := true
+@export var trees_burn := true                            # trees next to a fire (and struck by lightning) catch fire, burn, and fall
+@export var tree_burn_time := 18.0                        # seconds a tree burns before it falls
+@export var tree_catch_chance := 0.45                     # chance each 2 seconds that a tree beside a fire catches
+@export var burning_trees_spread := true                  # a burning tree lights the ground round it, so a wood burns patch by patch
+@export var max_burning_trees := 40
 
 @export_group("Volcanoes")
 @export var volcanoes_enabled := true
@@ -38,6 +43,12 @@ extends Node3D
 var _seed_rng := RandomNumberGenerator.new()
 var _fires: Array = []                                    # [{pos, age, life, size, gen, node, spread_t, lava}]
 var _soft: Texture2D
+var _puff: Texture2D                                      # a cloudy, uneven puff for smoke and ash
+var _ash_mat: StandardMaterial3D
+var _ash_mesh: QuadMesh
+var _bombs: Array = []                                    # lava bombs in flight
+var _burning: Array = []                                  # trees that are on fire
+var _providers: Array = []
 var _flame_mat: StandardMaterial3D
 var _smoke_mat: StandardMaterial3D
 var _flame_ramp: GradientTexture1D
@@ -68,6 +79,7 @@ func _setup() -> void:
 		weather = get_tree().get_first_node_in_group("weather")
 	if weather == null:
 		weather = _find_weather(get_tree().root)
+	_find_providers()
 	_make_assets()
 	_t_random = _seed_rng.randf_range(0.3, 1.0) * random_fire_interval
 
@@ -120,16 +132,30 @@ func _make_assets() -> void:
 	_flame_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_flame_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_flame_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	_flame_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	_flame_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	_flame_mat.billboard_keep_scale = true
 	_flame_mat.vertex_color_use_as_albedo = true
 	_flame_mat.albedo_texture = _soft
 	_flame_mat.disable_receive_shadows = true
 	_smoke_mat = StandardMaterial3D.new()
 	_smoke_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_smoke_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_smoke_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	_smoke_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	_smoke_mat.billboard_keep_scale = true
 	_smoke_mat.vertex_color_use_as_albedo = true
-	_smoke_mat.albedo_texture = _soft
+	_puff = _make_puff(128)
+	_smoke_mat.albedo_texture = _puff
+	_ash_mat = StandardMaterial3D.new()
+	_ash_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_ash_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	_ash_mat.billboard_keep_scale = true
+	_ash_mat.vertex_color_use_as_albedo = true
+	_ash_mat.albedo_texture = _puff
+	_ash_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_ash_mat.disable_receive_shadows = true
+	_ash_mesh = QuadMesh.new()
+	_ash_mesh.size = Vector2(1.0, 1.0)
+	_ash_mesh.material = _ash_mat
 	_flame_mesh = QuadMesh.new()
 	_flame_mesh.size = Vector2(1.0, 1.0)
 	_flame_mesh.material = _flame_mat
@@ -163,6 +189,24 @@ void fragment() {
 	ALBEDO = mix(hot * 1.4, cool, crust * 0.8);
 }
 """
+
+
+func _make_puff(size: int) -> ImageTexture:
+	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	var nz := FastNoiseLite.new()
+	nz.seed = 7
+	nz.frequency = 0.025
+	nz.fractal_octaves = 3
+	var half := float(size) * 0.5
+	for y in size:
+		for x in size:
+			var d := Vector2(float(x) - half + 0.5, float(y) - half + 0.5).length() / half
+			var fall := smoothstep(1.0, 0.0, d)
+			var n := nz.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
+			var a := clampf(fall * (0.65 + 0.7 * n), 0.0, 1.0)
+			a = a * a * (3.0 - 2.0 * a)
+			img.set_pixel(x, y, Color(1, 1, 1, a))
+	return ImageTexture.create_from_image(img)
 
 
 # ---------------------------------------------------------------- fires
@@ -239,7 +283,7 @@ func _add_fire(pos: Vector3, power: float, gen: int) -> bool:
 	light.visible = false
 	node.add_child(light)
 	node.scale = Vector3.ONE * 0.2
-	_fires.append({"pos": pos, "age": 0.0, "life": burn_time * power * _seed_rng.randf_range(0.7, 1.4), "size": 0.0, "power": power, "gen": gen, "node": node, "light": light, "flame": flame, "smoke": smoke, "spread_t": _seed_rng.randf_range(5.0, 9.0), "ph": _seed_rng.randf() * 10.0})
+	_fires.append({"pos": pos, "age": 0.0, "life": burn_time * power * _seed_rng.randf_range(0.7, 1.4), "size": 0.0, "power": power, "gen": gen, "node": node, "light": light, "flame": flame, "smoke": smoke, "spread_t": _seed_rng.randf_range(5.0, 9.0), "tree_t": _seed_rng.randf_range(0.5, 2.0), "ph": _seed_rng.randf() * 10.0})
 	return true
 
 
@@ -264,6 +308,8 @@ func _process(delta: float) -> void:
 			var d := _seed_rng.randf_range(random_fire_min_distance, random_fire_max_distance)
 			ignite(pp + Vector3(cos(a) * d, 0.0, sin(a) * d), _seed_rng.randf_range(0.7, 1.3), false)
 	_update_fires(delta, pp)
+	if trees_burn:
+		_update_burning(delta)
 	if volcanoes_enabled:
 		_t_vol -= delta
 		if _t_vol <= 0.0:
@@ -314,6 +360,12 @@ func _update_fires(delta: float, pp: Vector3) -> void:
 				var np := pos + Vector3(cos(a) * d, 0.0, sin(a) * d)
 				if ignite_spread(np, float(f["power"]) * 0.9, int(f["gen"]) + 1):
 					pass
+		# trees next to the flames catch fire
+		if trees_burn and sz > 0.45:
+			f["tree_t"] = float(f["tree_t"]) - delta
+			if float(f["tree_t"]) <= 0.0:
+				f["tree_t"] = 2.0
+				_check_trees(pos, sz, int(f["gen"]), rain)
 		# damage
 		if do_damage and sz > 0.35:
 			var r := 2.3 * sz + 0.6
@@ -409,6 +461,82 @@ func _burst_embers(pos: Vector3, amount: int, speed: float) -> void:
 
 
 # ---------------------------------------------------------------- volcanoes
+func _ramp(cols: Array, offs: Array) -> GradientTexture1D:
+	var g := Gradient.new()
+	g.colors = PackedColorArray(cols)
+	g.offsets = PackedFloat32Array(offs)
+	var t := GradientTexture1D.new()
+	t.gradient = g
+	return t
+
+
+func _grow_curve(a: float, b: float) -> CurveTexture:
+	var c := Curve.new()
+	c.add_point(Vector2(0, a))
+	c.add_point(Vector2(1, b))
+	var t := CurveTexture.new()
+	t.curve = c
+	return t
+
+
+func _ash_particles(amount: int, life: float, one_shot: bool, vmin: float, vmax: float, spread: float, damp_min: float, damp_max: float, smin: float, smax: float, grow: float, rad: float, ramp: GradientTexture1D) -> CPUParticles3D:
+	var p := CPUParticles3D.new()
+	p.amount = amount
+	p.lifetime = life
+	p.one_shot = one_shot
+	p.explosiveness = 0.9 if one_shot else 0.0
+	p.local_coords = false
+	p.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	p.emission_sphere_radius = rad
+	p.direction = Vector3.UP
+	p.spread = spread
+	p.initial_velocity_min = vmin
+	p.initial_velocity_max = vmax
+	p.damping_min = damp_min
+	p.damping_max = damp_max
+	p.gravity = Vector3(5.0, 1.5, 2.0)
+	p.scale_amount_min = smin
+	p.scale_amount_max = smax
+	var c := Curve.new()
+	c.min_value = 0.0
+	c.max_value = 4.0
+	c.add_point(Vector2(0, 0.35))
+	c.add_point(Vector2(1, grow))
+	p.scale_amount_curve = c
+	p.angle_min = 0.0
+	p.angle_max = 360.0
+	p.angular_velocity_min = -12.0
+	p.angular_velocity_max = 12.0
+	p.color_ramp = ramp.gradient
+	p.mesh = _ash_mesh
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return p
+
+
+func _glow_particles(amount: int, life: float, one_shot: bool, vmin: float, vmax: float, spread: float, smin: float, smax: float, rad: float, grav: float) -> CPUParticles3D:
+	var p := CPUParticles3D.new()
+	p.amount = amount
+	p.lifetime = life
+	p.one_shot = one_shot
+	p.explosiveness = 0.95 if one_shot else 0.0
+	p.local_coords = false
+	p.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	p.emission_sphere_radius = rad
+	p.direction = Vector3.UP
+	p.spread = spread
+	p.initial_velocity_min = vmin
+	p.initial_velocity_max = vmax
+	p.gravity = Vector3(0, -grav, 0)
+	p.scale_amount_min = smin
+	p.scale_amount_max = smax
+	p.angle_min = 0.0
+	p.angle_max = 360.0
+	p.color_ramp = _flame_ramp.gradient
+	p.mesh = _flame_mesh
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return p
+
+
 func _refresh_volcanoes(pp: Vector3) -> void:
 	if not terrain.has_method("volcano_sites_near"):
 		return
@@ -430,7 +558,7 @@ func _refresh_volcanoes(pp: Vector3) -> void:
 func _make_volcano(s: Array) -> Dictionary:
 	var cx: float = s[0]
 	var cz: float = s[1]
-	var cr: float = maxf(float(s[2]), 6.0)
+	var cr: float = maxf(float(s[2]), 8.0)
 	var ly: float = s[3]
 	var node := Node3D.new()
 	node.top_level = true
@@ -442,7 +570,7 @@ func _make_volcano(s: Array) -> Dictionary:
 	cm.top_radius = cr * 1.05
 	cm.bottom_radius = cr * 1.05
 	cm.height = 0.1
-	cm.radial_segments = 32
+	cm.radial_segments = 40
 	disc.mesh = cm
 	var lm := ShaderMaterial.new()
 	lm.shader = _lava_shader
@@ -451,60 +579,24 @@ func _make_volcano(s: Array) -> Dictionary:
 	node.add_child(disc)
 	var light := OmniLight3D.new()
 	light.light_color = Color(1.0, 0.45, 0.12)
-	light.omni_range = maxf(cr * 6.0, 120.0)
+	light.omni_range = maxf(cr * 8.0, 160.0)
 	light.light_energy = 3.0
-	light.position = Vector3(0, 6.0, 0)
+	light.position = Vector3(0, 8.0, 0)
 	node.add_child(light)
-	# smoke plume
-	var plume := GPUParticles3D.new()
-	plume.amount = 70
-	plume.lifetime = 16.0
-	plume.local_coords = false
-	plume.visibility_aabb = AABB(Vector3(-400, -20, -400), Vector3(800, 700, 800))
-	var pm := ParticleProcessMaterial.new()
-	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
-	pm.emission_sphere_radius = cr * 0.6
-	pm.direction = Vector3.UP
-	pm.spread = 12.0
-	pm.initial_velocity_min = 14.0
-	pm.initial_velocity_max = 26.0
-	pm.gravity = Vector3(3.0, 0.5, 1.0)
-	pm.scale_min = 12.0
-	pm.scale_max = 30.0
-	var sg := Gradient.new()
-	sg.colors = PackedColorArray([Color(0.35, 0.18, 0.1, 0.0), Color(0.16, 0.14, 0.14, 0.95), Color(0.3, 0.29, 0.29, 0.0)])
-	sg.offsets = PackedFloat32Array([0.0, 0.12, 1.0])
-	var sgt := GradientTexture1D.new()
-	sgt.gradient = sg
-	pm.color_ramp = sgt
-	plume.process_material = pm
-	plume.draw_pass_1 = _smoke_mesh
-	plume.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	plume.position = Vector3(0, 2.0, 0)
+	# the ash column: dark, billowing, climbing a few hundred metres and leaning with the wind
+	var col_ramp := _ramp([Color(0.9, 0.38, 0.1, 0.0), Color(0.55, 0.22, 0.09, 0.85), Color(0.16, 0.14, 0.13, 0.92), Color(0.34, 0.32, 0.31, 0.8), Color(0.5, 0.49, 0.48, 0.0)], [0.0, 0.05, 0.22, 0.65, 1.0])
+	var plume: CPUParticles3D = _ash_particles(300, 26.0, false, 20.0, 40.0, 9.0, 0.9, 1.4, 28.0, 60.0, 2.3, cr * 0.5, col_ramp)
+	plume.position = Vector3(0, 3.0, 0)
 	node.add_child(plume)
-	# sparks
-	var sparks := GPUParticles3D.new()
-	sparks.amount = 36
-	sparks.lifetime = 3.2
-	sparks.local_coords = false
-	sparks.visibility_aabb = AABB(Vector3(-120, -20, -120), Vector3(240, 200, 240))
-	var sm := ParticleProcessMaterial.new()
-	sm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
-	sm.emission_sphere_radius = cr * 0.8
-	sm.direction = Vector3.UP
-	sm.spread = 35.0
-	sm.initial_velocity_min = 8.0
-	sm.initial_velocity_max = 26.0
-	sm.gravity = Vector3(0, -9.8, 0)
-	sm.scale_min = 0.5
-	sm.scale_max = 1.2
-	sm.color_ramp = _flame_ramp
-	sparks.process_material = sm
-	sparks.draw_pass_1 = _flame_mesh
-	sparks.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# the glow at the foot of the column
+	var glow: CPUParticles3D = _glow_particles(26, 2.6, false, 10.0, 20.0, 14.0, 22.0, 44.0, cr * 0.6, -1.0)
+	glow.position = Vector3(0, 2.0, 0)
+	node.add_child(glow)
+	# a steady fountain of sparks
+	var sparks: CPUParticles3D = _glow_particles(50, 3.4, false, 14.0, 40.0, 38.0, 0.7, 1.6, cr * 0.8, 9.8)
 	node.add_child(sparks)
 	return {"node": node, "light": light, "lava": lm, "cr": cr, "ly": ly, "cx": cx, "cz": cz, "cone": float(s[4]),
-		"next": _seed_rng.randf_range(0.3, 1.0) * eruption_interval, "ph": _seed_rng.randf() * 10.0}
+		"next": _seed_rng.randf_range(0.3, 1.0) * eruption_interval, "ph": _seed_rng.randf() * 10.0, "flash": 0.0}
 
 
 func _update_volcanoes(delta: float, pp: Vector3) -> void:
@@ -513,13 +605,14 @@ func _update_volcanoes(delta: float, pp: Vector3) -> void:
 	for key in _vols.keys():
 		var v: Dictionary = _vols[key]
 		(v["lava"] as ShaderMaterial).set_shader_parameter("tm", t)
-		(v["light"] as OmniLight3D).light_energy = 3.0 + 0.8 * sin(t * 1.7 + float(v["ph"])) + 0.4 * sin(t * 4.1)
+		var fl: float = maxf(float(v["flash"]) - delta * 0.9, 0.0)
+		v["flash"] = fl
+		(v["light"] as OmniLight3D).light_energy = 3.0 + 0.8 * sin(t * 1.7 + float(v["ph"])) + 0.4 * sin(t * 4.1) + fl * 30.0
 		if eruptions:
 			v["next"] = float(v["next"]) - delta
 			if float(v["next"]) <= 0.0:
 				v["next"] = eruption_interval * _seed_rng.randf_range(0.5, 1.5)
 				_erupt(v)
-		# lava hurts
 		var dx := pp.x - float(v["cx"])
 		var dz := pp.z - float(v["cz"])
 		if sqrt(dx * dx + dz * dz) < float(v["cr"]) * 1.0 and pp.y < float(v["ly"]) + 1.6:
@@ -533,40 +626,324 @@ func _update_volcanoes(delta: float, pp: Vector3) -> void:
 		if _lava_t <= 0.0:
 			_lava_t = 0.4
 			player.call("take_damage", lava_damage * 0.4, player.global_position, null)
+	_update_bombs(delta)
 
 
 var _lava_t := 0.0
 
 
+func _boom(pos: Vector3, power: float) -> void:
+	if weather == null or player == null:
+		return
+	var d := player.global_position.distance_to(pos)
+	var q = weather.get("_thunder_queue")
+	if q is Array:
+		(q as Array).append({"delay": minf(d / 343.0, 6.0), "dist": d, "power": power})
+	if weather.get("camera_shake") == true and d < 900.0:
+		weather.set("_shake", maxf(float(weather.get("_shake")), (1.0 - d / 900.0) * 0.9))
+
+
 func _erupt(v: Dictionary) -> void:
 	var node: Node3D = v["node"]
 	var cr: float = v["cr"]
-	var p := CPUParticles3D.new()
-	p.amount = 60
-	p.lifetime = 7.0
-	p.one_shot = true
-	p.explosiveness = 0.95
-	p.direction = Vector3.UP
-	p.spread = 42.0
-	p.initial_velocity_min = 35.0
-	p.initial_velocity_max = 75.0
-	p.gravity = Vector3(0, -9.8, 0)
-	p.scale_amount_min = 1.5
-	p.scale_amount_max = 4.0
-	p.color_ramp = _flame_ramp.gradient
-	p.mesh = _flame_mesh
-	p.top_level = true
-	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(p)
-	p.global_position = node.global_position + Vector3(0, 2.0, 0)
-	p.emitting = true
-	get_tree().create_timer(9.0).timeout.connect(p.queue_free)
-	# lava bombs land on the slopes and start fires
+	var base := node.global_position
+	v["flash"] = 1.0
+	_boom(base, 1.6)
+	# 1. the blast: a flash of light and a ball of fire
+	var fl := MeshInstance3D.new()
+	var fq := QuadMesh.new()
+	fq.size = Vector2(1.0, 1.0)
+	var fm := StandardMaterial3D.new()
+	fm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	fm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	fm.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	fm.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	fm.albedo_texture = _soft
+	fm.albedo_color = Color(1.0, 0.7, 0.3, 1.0)
+	fq.material = fm
+	fl.mesh = fq
+	fl.top_level = true
+	fl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(fl)
+	fl.global_position = base + Vector3(0, 10.0, 0)
+	fl.scale = Vector3.ONE * cr * 2.0
+	var tw := create_tween().set_parallel(true)
+	tw.tween_property(fl, "scale", Vector3.ONE * cr * 9.0, 1.4).set_ease(Tween.EASE_OUT)
+	tw.tween_property(fm, "albedo_color:a", 0.0, 1.4)
+	tw.chain().tween_callback(fl.queue_free)
+	# 2. the shockwave ring
+	_shock_ring(base + Vector3(0, 25.0, 0), cr)
+	# 3. a thick burst of ash that rushes up and then spreads
+	var burst_ramp := _ramp([Color(1.0, 0.5, 0.15, 0.0), Color(0.6, 0.25, 0.1, 0.9), Color(0.14, 0.12, 0.11, 0.95), Color(0.36, 0.34, 0.33, 0.7), Color(0.5, 0.49, 0.48, 0.0)], [0.0, 0.04, 0.2, 0.7, 1.0])
+	var ash: CPUParticles3D = _ash_particles(160, 22.0, true, 55.0, 110.0, 32.0, 1.2, 2.2, 30.0, 70.0, 2.4, cr * 0.7, burst_ramp)
+	ash.top_level = true
+	add_child(ash)
+	ash.global_position = base + Vector3(0, 4.0, 0)
+	ash.emitting = true
+	get_tree().create_timer(24.0).timeout.connect(ash.queue_free)
+	# 4. fire and sparks thrown out
+	var fire: CPUParticles3D = _glow_particles(160, 5.0, true, 45.0, 120.0, 55.0, 0.8, 2.6, cr * 0.6, 9.8)
+	fire.top_level = true
+	add_child(fire)
+	fire.global_position = base + Vector3(0, 3.0, 0)
+	fire.emitting = true
+	get_tree().create_timer(7.0).timeout.connect(fire.queue_free)
+	# 5. lava bombs that arc out and land on the slopes
 	if terrain == null:
 		return
-	for i in eruption_fire_count:
+	for i in eruption_fire_count * 2:
 		var a := _seed_rng.randf() * TAU
-		var d := _seed_rng.randf_range(cr * 1.6, float(v["cone"]) * 0.55)
+		var d := _seed_rng.randf_range(cr * 1.8, float(v["cone"]) * 0.6)
 		var x: float = float(v["cx"]) + cos(a) * d
 		var z: float = float(v["cz"]) + sin(a) * d
-		_pending.append({"t": _seed_rng.randf_range(4.0, 7.0), "pos": Vector3(x, float(terrain.call("height_at", x, z)), z), "power": _seed_rng.randf_range(0.8, 1.3)})
+		var target := Vector3(x, float(terrain.call("height_at", x, z)), z)
+		_launch_bomb(base + Vector3(cos(a) * cr * 0.5, 4.0, sin(a) * cr * 0.5), target, _seed_rng.randf_range(0.8, 1.5), i < eruption_fire_count)
+
+
+func _shock_ring(pos: Vector3, cr: float) -> void:
+	var mi := MeshInstance3D.new()
+	var pl := PlaneMesh.new()
+	pl.size = Vector2(2.0, 2.0)
+	mi.mesh = pl
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, blend_add, shadows_disabled;
+uniform float fade = 1.0;
+void fragment() {
+	float d = length(UV * 2.0 - 1.0);
+	float ring = smoothstep(0.78, 0.94, d) * (1.0 - smoothstep(0.94, 1.0, d));
+	ALBEDO = vec3(1.0, 0.8, 0.55) * 1.3;
+	ALPHA = ring * fade * 0.6;
+}
+"""
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	mi.material_override = m
+	mi.top_level = true
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
+	mi.global_position = pos
+	mi.scale = Vector3.ONE * cr
+	var tw := create_tween().set_parallel(true)
+	tw.tween_property(mi, "scale", Vector3.ONE * 700.0, 4.5).set_ease(Tween.EASE_OUT)
+	tw.tween_method(func(f: float) -> void: m.set_shader_parameter("fade", f), 1.0, 0.0, 4.5)
+	tw.chain().tween_callback(mi.queue_free)
+
+
+func _launch_bomb(from: Vector3, target: Vector3, size: float, starts_fire: bool) -> void:
+	var flight := _seed_rng.randf_range(7.0, 11.0)
+	var g := Vector3(0, -9.8, 0)
+	var vel := (target - from - 0.5 * g * flight * flight) / flight
+	var node := Node3D.new()
+	node.top_level = true
+	add_child(node)
+	node.global_position = from
+	var core := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.9 * size
+	sm.height = 1.8 * size
+	sm.radial_segments = 10
+	sm.rings = 6
+	core.mesh = sm
+	var bm := StandardMaterial3D.new()
+	bm.albedo_color = Color(0.2, 0.08, 0.04)
+	bm.emission_enabled = true
+	bm.emission = Color(1.0, 0.42, 0.08)
+	bm.emission_energy_multiplier = 3.0
+	core.material_override = bm
+	core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.add_child(core)
+	var trail := CPUParticles3D.new()
+	trail.amount = 30
+	trail.lifetime = 2.2
+	trail.local_coords = false
+	trail.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	trail.emission_sphere_radius = 0.6 * size
+	trail.gravity = Vector3(0, 1.0, 0)
+	trail.scale_amount_min = 3.0 * size
+	trail.scale_amount_max = 6.0 * size
+	trail.color_ramp = _ramp([Color(1.0, 0.55, 0.15, 0.0), Color(0.9, 0.4, 0.1, 0.8), Color(0.18, 0.16, 0.15, 0.7), Color(0.3, 0.3, 0.3, 0.0)], [0.0, 0.05, 0.4, 1.0]).gradient
+	trail.mesh = _ash_mesh
+	trail.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.add_child(trail)
+	_bombs.append({"node": node, "p0": from, "v": vel, "t": 0.0, "T": flight, "target": target, "fire": starts_fire, "trail": trail, "size": size})
+
+
+func _update_bombs(delta: float) -> void:
+	for i in range(_bombs.size() - 1, -1, -1):
+		var b: Dictionary = _bombs[i]
+		var node: Node3D = b["node"]
+		if not is_instance_valid(node):
+			_bombs.remove_at(i)
+			continue
+		var t: float = float(b["t"]) + delta
+		b["t"] = t
+		var T: float = b["T"]
+		if t >= T:
+			var tp: Vector3 = b["target"]
+			_burst_embers(tp, 40, 18.0)
+			_boom(tp, 0.7)
+			if bool(b["fire"]):
+				ignite(tp, 1.2, true)
+			(b["trail"] as CPUParticles3D).emitting = false
+			node.get_child(0).visible = false
+			get_tree().create_timer(3.0).timeout.connect(node.queue_free)
+			_bombs.remove_at(i)
+			continue
+		node.global_position = (b["p0"] as Vector3) + (b["v"] as Vector3) * t + Vector3(0, -4.9, 0) * t * t
+
+
+# ---------------------------------------------------------------- burning trees
+## Where trees can be found: the weather script knows the sakura trees (it is also what fells them), nature_scatter has the oaks.
+func _find_providers() -> void:
+	_providers.clear()
+	if weather != null and weather.has_method("_trees_in_radius"):
+		_providers.append({"kind": "weather", "node": weather})
+	for n in get_tree().get_nodes_in_group("nature_scatter"):
+		_providers.append({"kind": "scatter", "node": n})
+
+
+func _check_trees(pos: Vector3, sz: float, gen: int, rain: float) -> void:
+	if _burning.size() >= max_burning_trees:
+		return
+	if _providers.is_empty() or Engine.get_physics_frames() % 120 == 0:
+		_find_providers()
+	var chance := tree_catch_chance * (1.4 if gen == 0 else 1.0) * clampf(1.0 - rain * 2.5, 0.0, 1.0)
+	var r := 2.6 * sz + 1.4
+	for p in _providers:
+		var node: Node = p["node"]
+		if not is_instance_valid(node):
+			continue
+		if p["kind"] == "weather":
+			for e in node.call("_trees_in_radius", pos, r, false):
+				var key: Vector2i = e[0]
+				var i: int = e[1]
+				var tid := "w%d,%d,%d" % [key.x, key.y, i]
+				if _is_burning(tid) or _seed_rng.randf() > chance:
+					continue
+				var d = node.call("_tree_cell", key, false)
+				if d == null:
+					continue
+				var o: Vector3 = node.call("_tree_origin", d, key, i)
+				_start_burning({"tid": tid, "kind": "weather", "node": node, "key": key, "i": i, "pos": o, "h": 6.0})
+		else:
+			for e in node.call("trees_near", pos, r):
+				var tid := "o%d,%d,%d" % [e["id"].x, e["id"].y, e["id"].z]
+				if _is_burning(tid) or _seed_rng.randf() > chance:
+					continue
+				_start_burning({"tid": tid, "kind": "scatter", "node": node, "id": e["id"], "pos": e["pos"], "h": e["h"]})
+				node.call("burn_start", e["id"])
+		if _burning.size() >= max_burning_trees:
+			return
+
+
+func _is_burning(tid: String) -> bool:
+	for b in _burning:
+		if b["tid"] == tid:
+			return true
+	return false
+
+
+func _start_burning(b: Dictionary) -> void:
+	var pos: Vector3 = b["pos"]
+	var h: float = b["h"]
+	var node := Node3D.new()
+	node.top_level = true
+	add_child(node)
+	node.global_position = pos
+	var flame := CPUParticles3D.new()
+	flame.amount = 34
+	flame.lifetime = 1.2
+	flame.local_coords = false
+	flame.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	flame.emission_sphere_radius = 1.5
+	flame.direction = Vector3.UP
+	flame.spread = 22.0
+	flame.initial_velocity_min = 1.5
+	flame.initial_velocity_max = 4.0
+	flame.gravity = Vector3(0, 1.5, 0)
+	flame.scale_amount_min = 2.4
+	flame.scale_amount_max = 4.8
+	flame.color_ramp = _flame_ramp.gradient
+	flame.mesh = _flame_mesh
+	flame.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	flame.position = Vector3(0, h * 0.55, 0)
+	node.add_child(flame)
+	var smoke := CPUParticles3D.new()
+	smoke.amount = 16
+	smoke.lifetime = 5.0
+	smoke.local_coords = false
+	smoke.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	smoke.emission_sphere_radius = 1.4
+	smoke.direction = Vector3.UP
+	smoke.spread = 14.0
+	smoke.initial_velocity_min = 2.0
+	smoke.initial_velocity_max = 3.6
+	smoke.gravity = Vector3(0.8, 1.0, 0.4)
+	smoke.scale_amount_min = 4.0
+	smoke.scale_amount_max = 8.0
+	smoke.color_ramp = _smoke_ramp.gradient
+	smoke.mesh = _smoke_mesh
+	smoke.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	smoke.position = Vector3(0, h * 0.8, 0)
+	node.add_child(smoke)
+	var light := OmniLight3D.new()
+	light.light_color = Color(1.0, 0.5, 0.18)
+	light.omni_range = 18.0
+	light.light_energy = 1.8
+	light.position = Vector3(0, h * 0.5, 0)
+	light.shadow_enabled = false
+	node.add_child(light)
+	b["fx"] = node
+	b["flame"] = flame
+	b["smoke"] = smoke
+	b["light"] = light
+	b["t"] = 0.0
+	b["dur"] = tree_burn_time * _seed_rng.randf_range(0.7, 1.3)
+	b["sp"] = _seed_rng.randf_range(1.0, 3.0)
+	_burning.append(b)
+
+
+func _update_burning(delta: float) -> void:
+	var rain := _rain()
+	for i in range(_burning.size() - 1, -1, -1):
+		var b: Dictionary = _burning[i]
+		var fx: Node3D = b["fx"]
+		if not is_instance_valid(fx):
+			_burning.remove_at(i)
+			continue
+		var t: float = float(b["t"]) + delta * (1.0 + rain * 2.0)
+		b["t"] = t
+		var dur: float = b["dur"]
+		var grow := clampf(t / 3.0, 0.0, 1.0)
+		fx.scale = Vector3.ONE * (0.4 + 0.6 * grow)
+		(b["light"] as OmniLight3D).light_energy = (1.8 + 0.6 * sin(t * 11.0 + float(i))) * grow
+		if burning_trees_spread:
+			b["sp"] = float(b["sp"]) - delta
+			if float(b["sp"]) <= 0.0 and t < dur - 2.0:
+				b["sp"] = _seed_rng.randf_range(2.5, 5.0)
+				if _seed_rng.randf() < 0.6 * clampf(1.0 - rain * 2.5, 0.0, 1.0):
+					var a := _seed_rng.randf() * TAU
+					var d := _seed_rng.randf_range(2.5, 6.0)
+					var bp: Vector3 = b["pos"]
+					ignite_spread(bp + Vector3(cos(a) * d, 0.0, sin(a) * d), 0.8, 1)
+		if t >= dur:
+			_finish_tree(b)
+			(b["flame"] as CPUParticles3D).emitting = false
+			(b["smoke"] as CPUParticles3D).emitting = false
+			(b["light"] as OmniLight3D).visible = false
+			get_tree().create_timer(6.0).timeout.connect(fx.queue_free)
+			_burning.remove_at(i)
+
+
+func _finish_tree(b: Dictionary) -> void:
+	var node: Node = b["node"]
+	if not is_instance_valid(node):
+		return
+	if b["kind"] == "weather":
+		var a := _seed_rng.randf() * TAU
+		node.call("_fell_tree", b["key"], b["i"], Vector3(cos(a), 0.0, sin(a)), false, false)
+	else:
+		node.call("burn_finish", b["id"])
+	_burst_embers(b["pos"] + Vector3(0, 1.0, 0), 30, 8.0)

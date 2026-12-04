@@ -15,7 +15,7 @@ extends Node3D
 
 @export_group("Distances")
 @export var cell_size := 48.0
-@export var tree_distance := 230.0                       # oaks this close are built
+@export var tree_distance := 320.0                       # oaks this close are built
 @export var rock_distance := 170.0
 @export var remove_margin := 60.0
 @export var cells_per_tick := 1                          # keeps it smooth: at most this many squares built at once
@@ -23,6 +23,7 @@ extends Node3D
 @export_group("Amounts")
 @export var oaks_enabled := true
 @export var oak_density := 1.0                           # 1 = normal woods, 0 = none
+@export_range(6, 20) var leaf_segments := 12               # leaf clump smoothness (8 = chunky, 16 = round and detailed)
 @export var oak_clearings := 0.4                         # how much open ground between the woods (0 = trees everywhere evenly)
 @export var oak_min_size := 0.85
 @export var oak_max_size := 1.6
@@ -33,6 +34,7 @@ extends Node3D
 @export var boulder_chance := 0.12                       # per square: a big boulder (several metres)
 @export var logs_enabled := true
 @export var log_chance := 0.25                           # per square: a fallen log
+@export var log_max_triangles := 1500                    # the log model is simplified to about this many triangles
 @export var log_size := 5.0                              # the log model is small, this scales it (5 = about 2.3 m long)
 @export var spawn_clear_radius := 14.0                   # nothing is placed this close to the world's middle (where you start)
 @export var tree_collision := true
@@ -47,6 +49,10 @@ var _log_aabb := AABB()
 var _bark: StandardMaterial3D = null
 var _leaf: StandardMaterial3D = null
 var _oak_variants: Array = []                             # ArrayMesh x 5
+var _trunk_variants: Array = []                           # the same oaks with no leaves, charred (stumps and burnt trunks)
+var _charred: StandardMaterial3D
+var _trees := {}                                          # cell -> every standing oak there (so fire can find and burn them)
+var _burned := {}                                         # oaks that have burned down, so they stay burnt when the square is rebuilt
 var _forest: FastNoiseLite
 var _rockn: FastNoiseLite
 
@@ -73,6 +79,7 @@ func _setup() -> void:
 	_rockn = FastNoiseLite.new()
 	_rockn.seed = _seed + 5
 	_rockn.frequency = 1.0 / 180.0
+	add_to_group("nature_scatter")
 	_load_models()
 	_make_oaks()
 
@@ -132,7 +139,7 @@ func _load_models() -> void:
 		for m in inst.find_children("*", "MeshInstance3D", true, false):
 			var mi := m as MeshInstance3D
 			if mi.mesh != null:
-				_log_mesh = mi.mesh
+				_log_mesh = _simplify(mi.mesh, log_max_triangles)
 				_log_aabb = mi.mesh.get_aabb()
 				break
 		inst.free()
@@ -166,7 +173,15 @@ func _make_oaks() -> void:
 	for v in 5:
 		var rng := RandomNumberGenerator.new()
 		rng.seed = _seed + 101 * v
-		_oak_variants.append(_build_oak(rng))
+		var m := _build_oak(rng)
+		_oak_variants.append(m)
+		if _charred == null:
+			_charred = _bark.duplicate() as StandardMaterial3D
+			_charred.albedo_color = Color(0.12, 0.1, 0.09)
+		var tm := ArrayMesh.new()
+		tm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, m.surface_get_arrays(0))
+		tm.surface_set_material(0, _charred)
+		_trunk_variants.append(tm)
 
 
 func _ring_pts(c: Vector3, r: float, sides: int, up: Vector3, rot: float) -> Array:
@@ -220,15 +235,16 @@ func _tube(st: SurfaceTool, pts: Array, radii: Array, sides: int, rng: RandomNum
 
 ## A lumpy leaf clump: a squashed sphere with jittered corners, darker underneath.
 func _blob(st: SurfaceTool, c: Vector3, r: float, rng: RandomNumberGenerator, tint: Color) -> void:
-	var seg := 8
-	var rg := 5
+	var seg := leaf_segments
+	var rg := maxi(leaf_segments * 5 / 8, 3)
 	var grid: Array = []
+	var pole_jit := 1.0 + rng.randf_range(-0.12, 0.12)
 	for j in rg + 1:
 		var row: Array = []
 		var phi := PI * float(j) / float(rg)
 		for i in seg:
 			var th := TAU * float(i) / float(seg)
-			var jit := 1.0 + rng.randf_range(-0.22, 0.22)
+			var jit := pole_jit if (j == 0 or j == rg) else 1.0 + rng.randf_range(-0.18, 0.18)
 			var dirv := Vector3(sin(phi) * cos(th), cos(phi) * 0.78, sin(phi) * sin(th))
 			var p := c + dirv * r * jit
 			row.append(p)
@@ -329,6 +345,7 @@ func _process(delta: float) -> void:
 		if Vector2(cx - pp.x, cz - pp.z).length() > far + remove_margin + cell_size:
 			(_cells[k] as Node).queue_free()
 			_cells.erase(k)
+			_trees.erase(k)
 
 
 func _hash2(a: int, b: int) -> int:
@@ -349,12 +366,17 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 	var body := StaticBody3D.new()
 	body.collision_layer = 1
 	root.add_child(body)
-	# ---- oaks
+	# ---- oaks (only in oak country; the sakura trees keep to the rest of the world)
 	if oaks_enabled and near_tree and oak_density > 0.0:
-		var fv := _forest.get_noise_2d(cc.x, cc.y) * 0.5 + 0.5                  # 0..1: where the woods are
-		var wood := smoothstep(0.35 * oak_clearings + 0.1, 0.62, fv)
-		var count := int(round(wood * 9.0 * oak_density + rng.randf() * 1.5))
+		var biome := 1.0
+		if terrain.has_method("oak_biome_at"):
+			biome = float(terrain.call("oak_biome_at", cc.x, cc.y))
+		var fv := _forest.get_noise_2d(cc.x, cc.y) * 0.5 + 0.5                  # 0..1: where the woods are inside oak country
+		var wood := smoothstep(0.3 * oak_clearings + 0.05, 0.55, fv)
+		var count := int(round(wood * 13.0 * oak_density + rng.randf() * 1.5)) if biome > 0.02 else 0
 		var per_variant: Array = [[], [], [], [], []]
+		var stumps: Array = [[], [], [], [], []]
+		var items: Array = []
 		for n in count:
 			var x := x0 + rng.randf() * cell_size
 			var z := z0 + rng.randf() * cell_size
@@ -363,13 +385,22 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 			var v := rng.randi() % 5
 			if Vector2(x, z).length() < spawn_clear_radius:
 				continue
+			if terrain.has_method("oak_biome_at") and float(terrain.call("oak_biome_at", x, z)) < 0.5:
+				continue
 			if terrain.call("is_wet_at", x, z, 2.5):
 				continue
 			var h: float = terrain.call("height_at", x, z)
 			var sl := absf(float(terrain.call("height_at", x + 1.5, z)) - float(terrain.call("height_at", x - 1.5, z))) + absf(float(terrain.call("height_at", x, z + 1.5)) - float(terrain.call("height_at", x, z - 1.5)))
 			if sl > 1.6 or h > 60.0:
 				continue
-			(per_variant[v] as Array).append(Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3.ONE * s), Vector3(x, h, z)))
+			var id := Vector3i(k.x, k.y, n)
+			var tf := Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3.ONE * s), Vector3(x, h, z))
+			if _burned.has(id):
+				(stumps[v] as Array).append(Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3(s, s * 0.3, s)), Vector3(x, h, z)))
+				continue
+			var item := {"id": id, "pos": Vector3(x, h, z), "s": s, "v": v, "yaw": yaw, "tf": tf, "state": 0, "mm": null, "idx": 0, "cs": null, "root": root}
+			(per_variant[v] as Array).append(tf)
+			item["idx"] = (per_variant[v] as Array).size() - 1
 			if tree_collision:
 				var cs := CollisionShape3D.new()
 				var cyl := CylinderShape3D.new()
@@ -378,11 +409,19 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 				cs.shape = cyl
 				cs.position = Vector3(x, h + 2.0 * s, z)
 				body.add_child(cs)
+				item["cs"] = cs
+			items.append(item)
 		for v in 5:
 			var arr: Array = per_variant[v]
-			if arr.is_empty():
-				continue
-			_add_multi(root, _oak_variants[v], arr, tree_distance + cell_size)
+			if not arr.is_empty():
+				var mm := _add_multi(root, _oak_variants[v], arr, tree_distance + cell_size)
+				for it in items:
+					if int(it["v"]) == v:
+						it["mm"] = mm
+			if not (stumps[v] as Array).is_empty():
+				_add_multi(root, _trunk_variants[v], stumps[v], tree_distance + cell_size)
+		if not items.is_empty():
+			_trees[k] = items
 	# ---- rocks
 	if rocks_enabled and near_rock and not _rock_meshes.is_empty() and rock_density > 0.0:
 		var rv := _rockn.get_noise_2d(cc.x, cc.y) * 0.5 + 0.5
@@ -456,7 +495,7 @@ func _place_rock(x: float, z: float, s: float, rng: RandomNumberGenerator, per_r
 		body.add_child(cs)
 
 
-func _add_multi(root: Node3D, mesh: Mesh, transforms: Array, vis_end: float) -> void:
+func _add_multi(root: Node3D, mesh: Mesh, transforms: Array, vis_end: float) -> MultiMesh:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = mesh
@@ -467,3 +506,110 @@ func _add_multi(root: Node3D, mesh: Mesh, transforms: Array, vis_end: float) -> 
 	mmi.multimesh = mm
 	root.add_child(mmi)
 	mmi.global_transform = Transform3D.IDENTITY
+	return mm
+
+
+## Makes a copy of a mesh with fewer triangles (the log model is a very detailed scan). Picks the first level of detail at or under the target.
+func _simplify(mesh: Mesh, target_tris: int) -> Mesh:
+	var im := ImporterMesh.new()
+	for s in mesh.get_surface_count():
+		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, mesh.surface_get_arrays(s), [], {}, mesh.surface_get_material(s), "")
+	im.generate_lods(25.0, 60.0, [])
+	var out := ArrayMesh.new()
+	for s in im.get_surface_count():
+		var arrays := mesh.surface_get_arrays(s)
+		var n := im.get_surface_lod_count(s)
+		var pick := -1
+		for l in n:
+			pick = l
+			if im.get_surface_lod_indices(s, l).size() / 3 <= target_tris:
+				break
+		if pick >= 0:
+			arrays[Mesh.ARRAY_INDEX] = im.get_surface_lod_indices(s, pick)
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		out.surface_set_material(s, mesh.surface_get_material(s))
+	return out
+
+
+# ---------------------------------------------------------------- fire: world_hazards.gd finds and burns oaks through these
+## Every standing oak within `radius` (flat distance) of pos: [{id, pos, h}].
+func trees_near(pos: Vector3, radius: float) -> Array:
+	var out: Array = []
+	var c0 := Vector2i(floori((pos.x - radius) / cell_size), floori((pos.z - radius) / cell_size))
+	var c1 := Vector2i(floori((pos.x + radius) / cell_size), floori((pos.z + radius) / cell_size))
+	for i in range(c0.x, c1.x + 1):
+		for j in range(c0.y, c1.y + 1):
+			var items = _trees.get(Vector2i(i, j))
+			if items == null:
+				continue
+			for it in items:
+				if int(it["state"]) != 0:
+					continue
+				var p: Vector3 = it["pos"]
+				if Vector2(p.x - pos.x, p.z - pos.z).length() <= radius:
+					out.append({"id": it["id"], "pos": p, "h": 4.5 * float(it["s"])})
+	return out
+
+
+func _find_tree(id: Vector3i) -> Dictionary:
+	var items = _trees.get(Vector2i(id.x, id.y))
+	if items == null:
+		return {}
+	for it in items:
+		if it["id"] == id:
+			return it
+	return {}
+
+
+## The oak starts to burn: it becomes its own object so its leaves can scorch and go black.
+func burn_start(id: Vector3i) -> void:
+	var it := _find_tree(id)
+	if it.is_empty() or int(it["state"]) != 0:
+		return
+	it["state"] = 1
+	var mm := it["mm"] as MultiMesh
+	if mm != null:
+		mm.set_instance_transform(int(it["idx"]), Transform3D(Basis.from_scale(Vector3.ZERO), it["pos"]))
+	var root := it["root"] as Node3D
+	if not is_instance_valid(root):
+		return
+	var mi := MeshInstance3D.new()
+	mi.mesh = _oak_variants[int(it["v"])]
+	var lm := _leaf.duplicate() as StandardMaterial3D
+	var bm := _bark.duplicate() as StandardMaterial3D
+	mi.set_surface_override_material(0, bm)
+	mi.set_surface_override_material(1, lm)
+	mi.top_level = true
+	root.add_child(mi)
+	mi.global_transform = it["tf"]
+	it["node"] = mi
+	var tw := mi.create_tween().set_parallel(true)
+	tw.tween_property(lm, "albedo_color", Color(0.1, 0.07, 0.04), 9.0)
+	tw.tween_property(bm, "albedo_color", Color(0.18, 0.15, 0.13), 9.0)
+
+
+## The oak has burned: the leaves are gone, the black trunk topples and lies there; it will be a stump if the square is rebuilt.
+func burn_finish(id: Vector3i) -> void:
+	var it := _find_tree(id)
+	if it.is_empty() or int(it["state"]) == 2:
+		return
+	if int(it["state"]) == 0:
+		burn_start(id)
+	it["state"] = 2
+	_burned[id] = true
+	var cs = it["cs"]
+	if cs != null and is_instance_valid(cs):
+		(cs as CollisionShape3D).set_deferred("disabled", true)
+	var mi = it.get("node")
+	if mi == null or not is_instance_valid(mi):
+		return
+	var node := mi as MeshInstance3D
+	node.mesh = _trunk_variants[int(it["v"])]
+	node.set_surface_override_material(0, _charred)
+	var p: Vector3 = it["pos"]
+	var a := float(it["yaw"]) * 3.1 + float(id.z)
+	var axis := Vector3(cos(a), 0.0, sin(a))
+	var start := node.global_transform
+	var tw := node.create_tween()
+	tw.tween_method(func(f: float) -> void:
+		node.global_transform = Transform3D(Basis(axis, f * deg_to_rad(86.0)) * start.basis, p), 0.0, 1.0, 2.2).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)

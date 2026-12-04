@@ -47,6 +47,8 @@ extends Node3D
 @export var far_trees_enabled := true                  # cheap copies of the real trees on the far ground (including mountains). Needs the tree script in the scene.
 @export var far_tree_distance := 1800.0                # how far out these trees are drawn (metres)
 @export var far_tree_cell := 160.0                     # trees are grouped into cells about this wide (made a whole number of tree-script cells)
+@export var far_tree_size_boost := 1.5                 # trees out on the far ground (past where the real trees stand) are this much bigger, so they read as a proper forest canopy
+@export_range(0, 3) var far_tree_extra := 1            # extra trees added around every far tree (0 = same count as the real forest, 1 = twice as dense, 2 = three times...)
 @export var far_tree_scale := 1.0                      # size of the cheap trees compared to the real ones (adjust if they look too big or small)
 @export_range(0.0, 0.9) var far_tree_thin := 0.4       # each far ring beyond the first shows this fraction fewer trees (cheaper; 0 = all of them)
 @export var far_tree_jobs := 2                         # cells being worked out on threads at once
@@ -331,7 +333,10 @@ func _generate(key: Vector3i) -> Dictionary:
 			uvs[i] = Vector2((c.x + lx) / tile_m, (c.y + lz) / tile_m)
 			var col: Color = terrain._vertex_color(c.x + lx, c.y + lz, h, nrm.y)
 			if forest_level > 0.0:
-				col = col.lerp(_forest_col, _forest_weight(c.x + lx, c.y + lz, h, nrm.y) * forest_level)
+				var fcol := _forest_col
+				if terrain.has_method("oak_biome_at"):
+					fcol = _forest_col.lerp(Color(0.16, 0.3, 0.1), float(terrain.call("oak_biome_at", c.x + lx, c.y + lz)))
+				col = col.lerp(fcol, _forest_weight(c.x + lx, c.y + lz, h, nrm.y) * forest_level)
 			colors[i] = col
 
 	# Skirts hung under the edges hide any crack between two rings.
@@ -629,32 +634,60 @@ func _ft_generate(key: Vector3i, here: Vector2) -> PackedFloat32Array:
 					break
 			if blocked:
 				continue
-			var h: float = terrain.height_at(x, z)
-			if h > _f_maxh:
-				continue
-			if h < _ft_water_y + 0.7:
-				continue
-			if keep_r > dens * (1.0 - smoothstep(_f_line, _f_maxh, h)):
-				continue
-			var hxp: float = terrain.height_at(x + 2.0, z)
-			var hxm: float = terrain.height_at(x - 2.0, z)
-			var hzp: float = terrain.height_at(x, z + 2.0)
-			var hzm: float = terrain.height_at(x, z - 2.0)
-			if minf(minf(hxp, hxm), minf(hzp, hzm)) < _ft_water_y + 0.9:
-				continue                                              # no tree whose roots would be at the water's edge
-			var sx: float = hxp - hxm
-			var sz: float = hzp - hzm
-			var slope_t := sqrt(sx * sx + sz * sz) / 4.0
-			if rad_to_deg(atan(slope_t)) > _f_slope:
-				continue
-			var s_real := lerpf(_ft_smin, _ft_smax, sr)
-			var y := h - (0.1 + slope_t * 0.8 * s_real)   # exactly where the real tree's roots will be
-			if band >= 0:
-				y = _ft_base_y(x, z, band)
 			var rkx := key.y * _ft_mult + floori(float(gi) / float(gn))
 			var rkz := key.z * _ft_mult + floori(float(gj) / float(gn))
-			out.append_array(PackedFloat32Array([x, y, z, yaw, s_real * far_tree_scale, hr, float(rkx), float(rkz)]))
+			var dnear := Vector2(x, z).distance_to(here)
+			var boost := 1.0
+			if band >= 0:
+				boost = lerpf(1.0, far_tree_size_boost, smoothstep(_ft_near_zone, _ft_near_zone * 2.0, dnear))
+			var one := _ft_try(x, z, yaw, sr, hr, keep_r, dens, band, rkx, rkz, boost)
+			if one.size() > 0:
+				out.append_array(one)
+			if band >= 0:
+				# thicker forest out on the far ground: more trees around each one, standing only on dry ground
+				for ex in far_tree_extra:
+					var ox := rng.randf_range(-1.0, 1.0) * sp * 0.75
+					var oz := rng.randf_range(-1.0, 1.0) * sp * 0.75
+					var ey := rng.randf() * TAU
+					var es := rng.randf()
+					var eh := rng.randf_range(0.92, 1.1)
+					var ek := rng.randf() * dens
+					var ee := _ft_try(x + ox, z + oz, ey, es, eh, ek, dens, band, rkx, rkz, boost)
+					if ee.size() > 0:
+						out.append_array(ee)
 	return out
+
+
+## One far tree at (x, z) if the spot is dry, not too steep and not on a mountain top: [x, y, z, yaw, size, height scale, cell x, cell z], or nothing.
+func _ft_try(x: float, z: float, yaw: float, sr: float, hr: float, keep_r: float, dens: float, band: int, rkx: int, rkz: int, boost: float) -> PackedFloat32Array:
+	var none := PackedFloat32Array()
+	if x * x + z * z < _f_clear * _f_clear:
+		return none
+	var h: float = terrain.height_at(x, z)
+	if h > _f_maxh or h < _ft_water_y + 0.7:
+		return none
+	if keep_r > dens * (1.0 - smoothstep(_f_line, _f_maxh, h)):
+		return none
+	if terrain.has_method("oak_biome_at") and terrain.call("oak_biome_at", x, z) > 0.5:
+		return none                                                  # oak country has its own trees
+	var hxp: float = terrain.height_at(x + 2.0, z)
+	var hxm: float = terrain.height_at(x - 2.0, z)
+	var hzp: float = terrain.height_at(x, z + 2.0)
+	var hzm: float = terrain.height_at(x, z - 2.0)
+	if minf(minf(hxp, hxm), minf(hzp, hzm)) < _ft_water_y + 0.9:
+		return none                                                  # no tree whose roots would be at the water's edge
+	if terrain.has_method("is_wet_at") and terrain.call("is_wet_at", x, z, 3.0):
+		return none                                                  # nor in or beside a river or pond
+	var sx: float = hxp - hxm
+	var sz: float = hzp - hzm
+	var slope_t := sqrt(sx * sx + sz * sz) / 4.0
+	if rad_to_deg(atan(slope_t)) > _f_slope:
+		return none
+	var s_real := lerpf(_ft_smin, _ft_smax, sr)
+	var y := h - (0.1 + slope_t * 0.8 * s_real)                      # exactly where the real tree's roots will be
+	if band >= 0:
+		y = _ft_base_y(x, z, band)
+	return PackedFloat32Array([x, y, z, yaw, s_real * far_tree_scale * boost, hr, float(rkx), float(rkz)])
 
 
 ## The height a tree should stand at on the far ground: the height of the far tile that is actually drawn there (the tiles are

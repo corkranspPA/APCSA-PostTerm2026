@@ -671,7 +671,7 @@ func _load_fire_models() -> void:
 		for m in inst.find_children("*", "MeshInstance3D", true, false):
 			var mi := m as MeshInstance3D
 			if mi.mesh != null:
-				_log_part = mi.mesh
+				_log_part = _simplify(mi.mesh, 1200)
 				_log_box = mi.mesh.get_aabb()
 				break
 		inst.free()
@@ -773,3 +773,25 @@ func _build_basic_fire(fire: Node3D) -> void:
 	ash.material_override = am
 	ash.position = Vector3(0, 0.03, 0)
 	fire.add_child(ash)
+
+
+## Makes a copy of a mesh with fewer triangles (the log model is a very detailed scan). Picks the first level of detail at or under the target.
+func _simplify(mesh: Mesh, target_tris: int) -> Mesh:
+	var im := ImporterMesh.new()
+	for s in mesh.get_surface_count():
+		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, mesh.surface_get_arrays(s), [], {}, mesh.surface_get_material(s), "")
+	im.generate_lods(25.0, 60.0, [])
+	var out := ArrayMesh.new()
+	for s in im.get_surface_count():
+		var arrays := mesh.surface_get_arrays(s)
+		var n := im.get_surface_lod_count(s)
+		var pick := -1
+		for l in n:
+			pick = l
+			if im.get_surface_lod_indices(s, l).size() / 3 <= target_tris:
+				break
+		if pick >= 0:
+			arrays[Mesh.ARRAY_INDEX] = im.get_surface_lod_indices(s, pick)
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		out.surface_set_material(s, mesh.surface_get_material(s))
+	return out

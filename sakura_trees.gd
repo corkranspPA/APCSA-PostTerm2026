@@ -353,6 +353,8 @@ func _get_cell(key: Vector2i) -> Dictionary:
 				continue
 			if h < _water_y + 0.7:
 				continue                                              # no trees in lakes, rivers or the sea
+			if terrain.has_method("oak_biome_at") and terrain.call("oak_biome_at", x, z) > 0.5:
+				continue                                           # oak country: the sakura trees stay in their own region
 			if _water_y > -1e8 and terrain.has_method("is_wet_at") and terrain.call("is_wet_at", x, z, 2.0):
 				continue                                           # not in or beside a river or pond
 			# Thinner and thinner towards the top of a mountain (a tree line) instead of a hard cut-off.

@@ -22,6 +22,7 @@
 [ext_resource type="Script" uid="uid://cd4jwa01fg3m7" path="res://goblin_camp.gd" id="20_82xsv"]
 [ext_resource type="Script" uid="uid://ct7oojd1l1sby" path="res://world_hazards.gd" id="21_ryguw"]
 [ext_resource type="Script" uid="uid://ddga7p5rftljs" path="res://nature_scatter.gd" id="22_d13ii"]
+[ext_resource type="Script" uid="uid://d72itdoo8wbq" path="res://loading_screen.gd" id="23_d13ii"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0xm2m"]
 
@@ -139,9 +140,9 @@ shape = SubResource("BoxShape3D_5vw27")
 [node name="enemy" parent="." unique_id=1990476701 instance=ExtResource("7_272bh")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 8.917671, 4.5, -10.791424)
 
-[node name="CanvasLayer" type="CanvasLayer" parent="." unique_id=1565754248]
+[node name="crosshair canvas" type="CanvasLayer" parent="." unique_id=1565754248]
 
-[node name="crosshair" type="Control" parent="CanvasLayer" unique_id=1683963539]
+[node name="crosshair" type="Control" parent="crosshair canvas" unique_id=1683963539]
 layout_mode = 3
 anchors_preset = 8
 anchor_left = 0.5
@@ -156,28 +157,28 @@ grow_horizontal = 2
 grow_vertical = 2
 script = ExtResource("8_5vw27")
 
-[node name="Top" type="ColorRect" parent="CanvasLayer/crosshair" unique_id=716783411]
+[node name="Top" type="ColorRect" parent="crosshair canvas/crosshair" unique_id=716783411]
 layout_mode = 0
 offset_left = -1.0
 offset_top = -14.0
 offset_right = 1.0
 offset_bottom = -6.0
 
-[node name="Bottom" type="ColorRect" parent="CanvasLayer/crosshair" unique_id=2087409027]
+[node name="Bottom" type="ColorRect" parent="crosshair canvas/crosshair" unique_id=2087409027]
 layout_mode = 0
 offset_left = -1.0
 offset_top = 6.0
 offset_right = 1.0
 offset_bottom = 14.0
 
-[node name="Left" type="ColorRect" parent="CanvasLayer/crosshair" unique_id=264233086]
+[node name="Left" type="ColorRect" parent="crosshair canvas/crosshair" unique_id=264233086]
 layout_mode = 0
 offset_left = -14.0
 offset_top = -1.0
 offset_right = -6.0
 offset_bottom = 1.0
 
-[node name="Right" type="ColorRect" parent="CanvasLayer/crosshair" unique_id=2078386064]
+[node name="Right" type="ColorRect" parent="crosshair canvas/crosshair" unique_id=2078386064]
 layout_mode = 0
 offset_left = 6.0
 offset_top = -1.0
@@ -230,3 +231,6 @@ script = ExtResource("21_ryguw")
 
 [node name="nature scatter" type="Node3D" parent="." unique_id=62231508]
 script = ExtResource("22_d13ii")
+
+[node name="loading screen" type="CanvasLayer" parent="." unique_id=1246256862]
+script = ExtResource("23_d13ii")

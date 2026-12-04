@@ -48,6 +48,14 @@ extends Node3D
 @export var detail_height := 0.5                       # small bumps on top of everything (more variation up close)
 @export var detail_wavelength := 14.0
 @export_range(0.0, 1.0) var mountain_amount := 0.35    # chance that each mountain slot holds a mountain (0 = none, 1 = every slot)
+@export_group("Biomes")
+@export var oak_biome_enabled := true                             # the world has oak country and sakura country; they do not mix
+@export var oak_biome_size := 1300.0                              # how big each region is (metres, wavelength of the noise)
+@export_range(0.0, 1.0) var oak_biome_threshold := 0.5            # lower = more oak country, higher = less
+@export var oak_grass_color := Color(0.27, 0.4, 0.15)             # the grass in oak country is a deeper, olive green
+@export_group("Volcanoes")
+@export var volcano_height_boost := 2.2                           # volcanoes are this many times taller than ordinary mountains
+@export var volcano_min_height := 150.0                           # and never lower than this
 @export_range(0.0, 1.0) var volcano_chance := 0.18             # share of mountains that are volcanoes (a cone with a crater of lava)
 @export var mountain_height := 100.0                   # how high a typical mountain stands above the ground (metres); each one varies a bit
 @export_range(0.0, 1.0) var mountain_height_variation := 0.6   # how much the height differs from mountain to mountain (0 = all alike, 1 = from low hills to giants)
@@ -207,6 +215,7 @@ var _n_ridge: FastNoiseLite
 var _n_mat1: FastNoiseLite
 var _n_mat2: FastNoiseLite
 var _n_patch: FastNoiseLite
+var _n_biome: FastNoiseLite
 var _n_water: FastNoiseLite
 var _n_warp: FastNoiseLite
 var _n_zone: FastNoiseLite
@@ -349,6 +358,7 @@ func _setup_noise() -> void:
 	_n_mat1 = _make_noise(21, material_patch_size, 2)   # where dirt, dry sand lie
 	_n_mat2 = _make_noise(22, material_patch_size * 0.7, 2)   # where gravel and clay lie
 	_n_patch = _make_noise(6, 22.0, 2)
+	_n_biome = _make_noise(31, oak_biome_size, 2)
 	_n_water = _make_noise(7, river_wavelength, 2)
 	_n_warp = _make_noise(8, 450.0, 2)
 	_n_zone = _make_noise(9, 3500.0, 1)
@@ -857,6 +867,8 @@ func _mountain_at(cell: Vector2i) -> PackedFloat32Array:
 			kind = 1 if type_roll < 0.3 else 0
 		if vroll < volcano_chance:
 			kind = 5
+			height = maxf(height * volcano_height_boost, volcano_min_height)
+			radius *= 1.1
 		if sqrt(mx * mx + mz * mz) > radius + spawn_flat_radius * 2.0:   # never on top of the spawn area
 			res = PackedFloat32Array([mx, mz, radius, height, float(kind), cos(angle), sin(angle), steps])
 	_mtn_mutex.lock()
@@ -906,9 +918,19 @@ func volcano_sites_near(x: float, z: float, radius: float) -> Array:
 	return out
 
 
+## 0 in sakura country .. 1 in oak country (with a soft edge between them).
+func oak_biome_at(x: float, z: float) -> float:
+	if not oak_biome_enabled:
+		return 0.0
+	var n := _n_biome.get_noise_2d(x, z) * 0.5 + 0.5
+	return smoothstep(oak_biome_threshold - 0.04, oak_biome_threshold + 0.04, n)
+
+
 func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 	var patch := _n_patch.get_noise_2d(wx, wz) * 0.5 + 0.5
 	var col := grass_color_a.lerp(grass_color_b, patch)
+	if oak_biome_enabled:
+		col = col.lerp(oak_grass_color.lerp(oak_grass_color.lightened(0.18), patch), oak_biome_at(wx, wz) * 0.85)
 	if materials_enabled:
 		var m1 := _n_mat1.get_noise_2d(wx, wz)
 		var m2 := _n_mat2.get_noise_2d(wx, wz)
