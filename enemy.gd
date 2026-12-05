@@ -84,6 +84,7 @@ var windup_material: StandardMaterial3D = null
 # HEALTH / DAMAGE
 # =========================
 @export var max_health := 100.0
+@export var xp_value := 0.0                           # experience the player gets for killing this (0 = worked out from its health, damage and speed, so harder enemies give more)
 var health := 100.0
 var is_dead := false
 
@@ -857,7 +858,18 @@ func _start_flash() -> void:
 # =========================
 # DEATH
 # =========================
+## Experience for killing this enemy: grows with how tough, hard-hitting and fast it rolled.
+func xp_reward() -> float:
+	if xp_value > 0.0:
+		return xp_value
+	return 8.0 * pow(maxf(max_health, 1.0) / 100.0, 0.6) * pow(maxf(attack_damage, 1.0) / 20.0, 0.6) * pow(maxf(move_speed, 0.5) / 3.5, 0.3)
+
+
 func die() -> void:
+	if not is_dead:
+		var ps := get_tree().root.get_node_or_null("PlayerStats")
+		if ps != null:
+			ps.call("give_xp", xp_reward(), self)
 	is_dead = true
 	attack_phase = AttackPhase.NONE
 	velocity = Vector3.ZERO

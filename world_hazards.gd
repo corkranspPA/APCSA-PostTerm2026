@@ -1,7 +1,7 @@
 extends Node3D
 ## WORLD HAZARDS: wildfires and volcanoes. Attach it to a plain Node3D (it finds the ground, the player and the weather itself).
 ##
-## FIRES   start on their own now and then on dry ground near you, when lightning strikes (weather.gd calls ignite() for you),
+## FIRES   start when lightning strikes and when lava lands on wood (random fires are off unless you turn them on) (weather.gd calls ignite() for you),
 ##         or when a volcano throws lava. They grow, spread a little to dry ground, burn out and leave a black scorch mark.
 ##         Rain, snow and water put them out. Standing in one hurts you and the enemies.
 ## VOLCANOES  (ground_chunks.gd makes the mountains; this draws the glowing lava in the crater, the smoke plume and sparks, and
@@ -15,7 +15,7 @@ extends Node3D
 
 @export_group("Fires")
 @export var fires_enabled := true
-@export var random_fires := true                          # fires that start by themselves
+@export var random_fires := false                         # fires that start by themselves (off: fires now come only from lightning, and from lava landing on wood)
 @export var random_fire_interval := 150.0                 # average seconds between them
 @export var random_fire_min_distance := 50.0
 @export var random_fire_max_distance := 240.0
@@ -38,6 +38,8 @@ extends Node3D
 @export var eruptions := true
 @export var eruption_interval := 70.0                     # average seconds between eruptions of a volcano
 @export var lava_damage := 45.0                           # health per second standing in lava
+@export var eruption_bomb_count := 70                       # molten rocks thrown out by each eruption
+@export var eruption_range := 1.3                          # how far they land, as a share of the volcano's cone radius
 @export var eruption_fire_count := 4                      # fires each eruption lands on the slopes
 
 var _seed_rng := RandomNumberGenerator.new()
@@ -691,13 +693,49 @@ func _erupt(v: Dictionary) -> void:
 	# 5. lava bombs that arc out and land on the slopes
 	if terrain == null:
 		return
-	for i in eruption_fire_count * 2:
+	for i in eruption_bomb_count:
 		var a := _seed_rng.randf() * TAU
-		var d := _seed_rng.randf_range(cr * 1.8, float(v["cone"]) * 0.6)
+		var cone := float(v["cone"])
+		var d := _seed_rng.randf_range(cr * 1.5, cone * eruption_range * sqrt(_seed_rng.randf()))
 		var x: float = float(v["cx"]) + cos(a) * d
 		var z: float = float(v["cz"]) + sin(a) * d
 		var target := Vector3(x, float(terrain.call("height_at", x, z)), z)
-		_launch_bomb(base + Vector3(cos(a) * cr * 0.5, 4.0, sin(a) * cr * 0.5), target, _seed_rng.randf_range(0.8, 1.5), i < eruption_fire_count)
+		var sz := _seed_rng.randf_range(0.6, 1.4) * (2.4 if _seed_rng.randf() < 0.12 else 1.0)    # now and then a huge boulder
+		var from := base + Vector3(cos(a) * cr * 0.4, 4.0, sin(a) * cr * 0.4)
+		var fire_it := _seed_rng.randf() < 0.5
+		var delay := _seed_rng.randf_range(0.0, 5.0)
+		if i < 12:
+			delay = _seed_rng.randf_range(0.0, 0.6)
+		get_tree().create_timer(delay).timeout.connect(_launch_bomb.bind(from, target, sz, fire_it))
+
+
+## A pool of molten rock where a bomb lands: it glows, then cools to black rock and fades.
+func _lava_splat(pos: Vector3, size: float) -> void:
+	var mi := MeshInstance3D.new()
+	var cyl := CylinderMesh.new()
+	cyl.top_radius = 1.6 * size
+	cyl.bottom_radius = 2.2 * size
+	cyl.height = 0.25
+	cyl.radial_segments = 12
+	cyl.rings = 1
+	mi.mesh = cyl
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(0.25, 0.1, 0.05)
+	m.emission_enabled = true
+	m.emission = Color(1.0, 0.4, 0.08)
+	m.emission_energy_multiplier = 2.5
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mi.material_override = m
+	mi.top_level = true
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
+	mi.global_position = pos + Vector3(0, 0.1, 0)
+	mi.scale = Vector3(0.3, 1.0, 0.3)
+	var tw := create_tween()
+	tw.tween_property(mi, "scale", Vector3.ONE, 0.5).set_ease(Tween.EASE_OUT)
+	tw.tween_property(m, "emission_energy_multiplier", 0.0, 14.0 * size).set_delay(1.0)
+	tw.parallel().tween_property(m, "albedo_color:a", 0.0, 8.0).set_delay(12.0 * size)
+	tw.tween_callback(mi.queue_free)
 
 
 func _shock_ring(pos: Vector3, cr: float) -> void:
@@ -743,8 +781,8 @@ func _launch_bomb(from: Vector3, target: Vector3, size: float, starts_fire: bool
 	var sm := SphereMesh.new()
 	sm.radius = 0.9 * size
 	sm.height = 1.8 * size
-	sm.radial_segments = 10
-	sm.rings = 6
+	sm.radial_segments = 12
+	sm.rings = 8
 	core.mesh = sm
 	var bm := StandardMaterial3D.new()
 	bm.albedo_color = Color(0.2, 0.08, 0.04)
@@ -782,16 +820,45 @@ func _update_bombs(delta: float) -> void:
 		var T: float = b["T"]
 		if t >= T:
 			var tp: Vector3 = b["target"]
-			_burst_embers(tp, 40, 18.0)
-			_boom(tp, 0.7)
-			if bool(b["fire"]):
-				ignite(tp, 1.2, true)
+			var bsz: float = b["size"]
+			_burst_embers(tp, int(14.0 + 14.0 * bsz), 12.0 + 6.0 * bsz)
+			_boom(tp, 0.4 + 0.3 * bsz)
+			_lava_splat(tp, bsz)
+			if _wood_near(tp, 3.5 + 1.5 * bsz):                        # lava only starts a fire where it hits something that burns
+				ignite(tp, 0.8 + 0.4 * bsz, true)
+			_bomb_hit(tp, bsz)
 			(b["trail"] as CPUParticles3D).emitting = false
 			node.get_child(0).visible = false
 			get_tree().create_timer(3.0).timeout.connect(node.queue_free)
 			_bombs.remove_at(i)
 			continue
 		node.global_position = (b["p0"] as Vector3) + (b["v"] as Vector3) * t + Vector3(0, -4.9, 0) * t * t
+
+
+## True when a tree (sakura or oak) stands within r of pos: what lava can set alight.
+func _wood_near(pos: Vector3, r: float) -> bool:
+	if _providers.is_empty():
+		_find_providers()
+	for p in _providers:
+		var node: Node = p["node"]
+		if not is_instance_valid(node):
+			continue
+		if p["kind"] == "weather":
+			if not (node.call("_trees_in_radius", pos, r, false) as Array).is_empty():
+				return true
+		elif not (node.call("trees_near", pos, r) as Array).is_empty():
+			return true
+	return false
+
+
+## A landing bomb hurts anything right under it.
+func _bomb_hit(pos: Vector3, size: float) -> void:
+	var r := 3.0 * size + 1.0
+	if player != null and player.global_position.distance_to(pos) < r and player.has_method("take_damage"):
+		player.call("take_damage", lava_damage * 0.6 * size, pos, null)
+	for e in get_tree().get_nodes_in_group("enemy"):
+		if e is Node3D and e.get("is_dead") != true and (e as Node3D).global_position.distance_to(pos) < r and e.has_method("take_damage"):
+			e.call("take_damage", lava_damage * 1.2 * size, pos, null)
 
 
 # ---------------------------------------------------------------- burning trees

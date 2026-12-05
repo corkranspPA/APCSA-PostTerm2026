@@ -31,6 +31,7 @@ extends Node3D
 # WORLD
 # -------------------------
 @export var player: Node3D                             # leave empty to find a node in group "player", or one named "Player"
+@export var use_save_seed := true                      # use the world seed from the title / load screen when there is one
 @export var seed_value := 0                            # 0 = a new random world every run. Any other number = that exact world.
 @export var chunk_size := 32.0                         # metres per chunk side
 @export var chunk_resolution := 24                     # grid cells per chunk side at FULL detail (higher = smoother ground, slower to generate)
@@ -56,7 +57,7 @@ extends Node3D
 @export_group("Volcanoes")
 @export var volcano_height_boost := 2.2                           # volcanoes are this many times taller than ordinary mountains
 @export var volcano_min_height := 150.0                           # and never lower than this
-@export_range(0.0, 1.0) var volcano_chance := 0.18             # share of mountains that are volcanoes (a cone with a crater of lava)
+@export_range(0.0, 1.0) var volcano_chance := 0.05             # share of mountains that are volcanoes (a cone with a crater of lava)
 @export var mountain_height := 100.0                   # how high a typical mountain stands above the ground (metres); each one varies a bit
 @export_range(0.0, 1.0) var mountain_height_variation := 0.6   # how much the height differs from mountain to mountain (0 = all alike, 1 = from low hills to giants)
 @export_range(0.0, 1.0) var mountain_wall_chance := 0.5        # share of mountains with flat walls and sheer faces (flat-topped mesas, stepped terraces, one-sided cliffs). The rest are peaks.
@@ -74,25 +75,27 @@ extends Node3D
 # FLOATING OBJECTS - the ground rises up to meet them
 # -------------------------
 @export_group("Water")
+@export var only_real_water := true                    # water only appears in real lakes, rivers, ponds and the sea. Low ground that isn't one of those stays dry
+@export var beds_need_water := true                    # river, lake and sea beds, shores and beaches only appear when water.gd is in the scene to draw the water. Otherwise the ground stays plain grass
 @export var water_enabled := true                      # oceans, lakes, ponds and rivers (the water surface itself is drawn by water.gd)
 @export var water_level := -3.0                        # height of every water surface (metres). Low ground below this fills with water
 @export var ocean_centres: Array[Vector3] = [Vector3(2600.0, 900.0, 1900.0), Vector3(-2400.0, -2800.0, 1600.0)]   # each ocean: x, z, radius (metres). Swimming across one takes many minutes
 @export var ocean_depth := 70.0
 @export var lakes_enabled := true
-@export_range(0.0, 1.0) var lake_chance := 0.4         # chance that each lake slot holds a lake
+@export_range(0.0, 1.0) var lake_chance := 0.55        # chance that each lake slot holds a lake
 @export var lake_spacing := 700.0
-@export var lake_min_radius := 50.0
-@export var lake_max_radius := 150.0
+@export var lake_min_radius := 70.0
+@export var lake_max_radius := 130.0
 @export var lake_depth := 16.0
 @export var ponds_enabled := true
 @export var spawn_pond := false                         # a test pond right next to where you start, with an enemy floating in it (turn off when you are done looking at the swimming)
 @export var spawn_pond_offset := Vector2(0.0, -24.0)   # where its middle is, in metres from the world origin (x, z)
 @export var spawn_pond_radius := 12.0
 @export var spawn_pond_enemy := false
-@export_range(0.0, 1.0) var pond_chance := 0.3
+@export_range(0.0, 1.0) var pond_chance := 0.4
 @export var pond_spacing := 150.0
-@export var pond_min_radius := 6.0
-@export var pond_max_radius := 20.0
+@export var pond_min_radius := 9.0
+@export var pond_max_radius := 16.0
 @export var pond_depth := 5.0
 @export var rivers_enabled := false                    # the old straight-through rivers; the water cycle below replaces them
 @export var river_wavelength := 2400.0                 # bigger = rivers further apart
@@ -102,6 +105,7 @@ extends Node3D
 @export var water_max_land_height := 14.0              # lakes, ponds and rivers fade out on ground higher than this (so none on mountains)
 @export_group("Ground materials")
 @export var materials_enabled := true                  # patches of bare dirt, gravel, dry sand, clay, mossy rock and volcanic ash
+@export var ground_zone_size := 1000.0                 # size of the ground regions (metres): meadows, dry plains, bare earth, stony ground. Textures only appear in their own region
 @export var material_patch_size := 160.0               # how big the patches are (metres)
 @export var dirt_color := Color(0.43, 0.32, 0.21)
 @export var gravel_color := Color(0.56, 0.54, 0.5)
@@ -161,6 +165,8 @@ var _camp_mtx := Mutex.new()
 @export var snow_color := Color(0.93, 0.95, 0.98)
 @export_range(0.0, 1.0) var rock_slope := 0.85         # steeper than this turns to rock (higher = more rock)
 @export var rock_height := 50.0                        # above this height the ground turns to rock
+@export var mountain_snow := true                       # permanent snow on the high ground is a separate layer lying on top of the ground (not painted into it)
+@export_range(0.0, 1.0) var mountain_snow_cover := 0.2   # how much of the high ground it covers (the weather adds to this)
 @export var snow_height := 85.0                        # above this height flatter ground turns to snow (set very high for no snow)
 
 # -------------------------
@@ -173,6 +179,29 @@ var _camp_mtx := Mutex.new()
 @export_range(0.0, 1.0) var grass_color_strength := 0.85   # with a texture: how strongly the painted colours tint it (0 = pure texture)
 @export var grass_tile_meters := 4.0                   # how many metres one copy of the texture covers (smaller = finer grass)
 @export_range(0.0, 1.0) var grass_roughness := 1.0
+
+# -------------------------
+# GROUND TEXTURES: drop an image into any slot and that kind of ground uses it. Empty slots keep their painted colour.
+# (The seamless images in the textures folder are named after these slots.) Needs at least one slot filled to switch the
+# multi-texture ground shader on; the grass slot above is the base layer.
+# -------------------------
+@export_group("Ground textures")
+@export var tex_dirt: Texture2D                        # bare earth patches
+@export var tex_dry_grass: Texture2D                   # dry, sandy flats and straw-coloured patches
+@export var tex_stone: Texture2D                       # gravel, cliffs and mountain rock
+@export var tex_rock_brown: Texture2D                  # clay and brown rock
+@export var tex_rock_black: Texture2D                  # volcano slopes, ash and cooled lava
+@export var tex_river_bed: Texture2D                   # the bottom of rivers
+@export var tex_lake_bed: Texture2D                    # the bottom of lakes and ponds
+@export var tex_ocean_bed: Texture2D                   # the sea floor
+@export var tex_river_shore: Texture2D                 # river banks
+@export var tex_lake_shore: Texture2D                  # lake and pond shores
+@export var tex_beach: Texture2D                       # ocean beaches
+@export_range(0.0, 1.0) var ground_tint_strength := 0.35   # how much the painted colours still tint the textures (0 = pure photo)
+@export var ground_tile_meters := 6.0                  # metres per copy of the flat textures (dirt, sand, shores, beds)
+@export var rock_tile_meters := 9.0                    # metres per copy of the rock textures
+@export_range(0.0, 3.0) var lava_glow := 1.6           # how brightly cracks in the volcano slopes glow near the crater
+@export_group("")
 
 # -------------------------
 # LEVEL OF DETAIL - the main fix for lag when standing on a mountain
@@ -216,6 +245,8 @@ var _n_mat1: FastNoiseLite
 var _n_mat2: FastNoiseLite
 var _n_patch: FastNoiseLite
 var _n_biome: FastNoiseLite
+var _n_zone1: FastNoiseLite
+var _n_zone2: FastNoiseLite
 var _n_water: FastNoiseLite
 var _n_warp: FastNoiseLite
 var _n_zone: FastNoiseLite
@@ -227,7 +258,8 @@ var _mtn_cells := {}                                   # Vector2i -> PackedFloat
 var _anchors := PackedFloat32Array()                    # NEW: raised ground under floating objects, 6 numbers each: centre x, z, half size x, z, bottom y, blend
 var _mtn_mutex := Mutex.new()                          # the mountain memory is used from several threads, so it is locked
 var _idx_mutex := Mutex.new()
-var _material: StandardMaterial3D
+var _material: Material
+var _splat := false                                   # true when the multi-texture ground shader is in use
 var _tint_k := 1.0
 var _snow_mat: ShaderMaterial
 var _snow_cover := 0.0
@@ -267,7 +299,12 @@ func _place_pond_enemy() -> void:
 
 
 func _ready() -> void:
+	_water_drawn = water_enabled and (not beds_need_water or _water_node_present())
+	var ps := get_tree().root.get_node_or_null("PlayerStats")
+	if ps != null and use_save_seed and int(ps.get("world_seed")) != 0:
+		seed_value = int(ps.get("world_seed"))             # the world you picked on the title / load screen
 	_seed = seed_value if seed_value != 0 else randi()
+	seed_value = _seed                                      # the other scripts (trees, camps, hazards) read it from here
 	print("terrain_chunks: seed = ", _seed)
 	_setup_noise()
 	if cycle_enabled and water_enabled:
@@ -277,8 +314,10 @@ func _ready() -> void:
 		var found := _scan_anchors()
 		if found > 0:
 			print("terrain_chunks: raised the ground under ", found, " floating object(s)")
+	_splat = _any_ground_texture()
 	_material = _make_material()
-	_tint_k = grass_color_strength if grass_texture != null else 1.0
+	set_snow_cover(_snow_cover)                          # switches on the permanent mountain snow layer
+	_tint_k = 1.0 if _splat else (grass_color_strength if grass_texture != null else 1.0)
 
 	# Build the shared triangle lists now, so the worker threads only ever read them.
 	for t in 3:
@@ -359,6 +398,8 @@ func _setup_noise() -> void:
 	_n_mat2 = _make_noise(22, material_patch_size * 0.7, 2)   # where gravel and clay lie
 	_n_patch = _make_noise(6, 22.0, 2)
 	_n_biome = _make_noise(31, oak_biome_size, 2)
+	_n_zone1 = _make_noise(41, ground_zone_size, 2)      # which ground region you are in: meadow, dry plains, bare earth
+	_n_zone2 = _make_noise(42, ground_zone_size * 0.8, 2)   # stony ground
 	_n_water = _make_noise(7, river_wavelength, 2)
 	_n_warp = _make_noise(8, 450.0, 2)
 	_n_zone = _make_noise(9, 3500.0, 1)
@@ -502,6 +543,8 @@ func _carve_water(x: float, z: float, h: float) -> float:
 			var margin := minf(pond_max_radius * 1.9 + 8.0, pond_spacing * 0.5 - 1.0)
 			var qx := float(px) * pond_spacing + margin + (pond_spacing - 2.0 * margin) * _hfrac(_seed + 203, px, pz)
 			var qz := float(pz) * pond_spacing + margin + (pond_spacing - 2.0 * margin) * _hfrac(_seed + 204, px, pz)
+			if lakes_enabled and _near_lake(qx, qz, rr + 40.0):
+				qx = 1.0e9                                              # ponds keep clear of lakes, so the water is spaced evenly
 			var dx := x - qx
 			var dz := z - qz
 			if dx * dx + dz * dz < rr * rr * 2.9:
@@ -523,6 +566,12 @@ func _carve_water(x: float, z: float, h: float) -> float:
 		var pd := sqrt(pdx * pdx + pdz * pdz)
 		if pd < spawn_pond_radius + 14.0:
 			out = _basin(out, pd, spawn_pond_radius, pond_depth, 7.0, 0.6, 1.0)
+	if only_real_water:
+		# low ground that no lake, river, pond or sea has claimed stays dry land instead of becoming a puddle of water
+		var carved := h - out
+		var unclaimed := 1.0 - smoothstep(0.0, 1.5, carved)
+		if unclaimed > 0.0 and out < water_level + 0.6:
+			out = lerpf(out, water_level + 0.6, unclaimed)
 	return out
 
 
@@ -892,7 +941,7 @@ func _volcano_info(x: float, z: float) -> Vector2:
 			var d := Vector2(x - m[0], z - m[1]).length() / m[2]
 			if d > 1.05:
 				continue
-			var ash := 1.0 - smoothstep(0.5, 1.0, d)
+			var ash := 1.0 - smoothstep(0.8, 1.02, d)
 			var ridge := _n_ridge.get_noise_2d(x, z) * 0.5 + 0.5
 			var lava := (1.0 - smoothstep(0.1, 0.16, d))
 			lava = maxf(lava, smoothstep(0.62, 0.78, ridge) * (1.0 - smoothstep(0.12, 0.55, d)) * 0.9)
@@ -926,7 +975,56 @@ func oak_biome_at(x: float, z: float) -> float:
 	return smoothstep(oak_biome_threshold - 0.04, oak_biome_threshold + 0.04, n)
 
 
-func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
+## Weights: 0 dirt, 1 dry, 2 stone, 3 brown rock, 4 black rock, 5 ash, 6 river bed, 7 lake bed, 8 ocean bed, 9 river shore, 10 lake shore,
+## 11 beach, 12 snow, 13 lava. (Grass is whatever is left over.) Only filled in when w is not empty.
+static func _wmix(w: PackedFloat32Array, idx: int, a: float) -> void:
+	if w.is_empty() or a <= 0.0:
+		return
+	var k := 1.0 - minf(a, 1.0)
+	for i in 14:
+		w[i] *= k
+	w[idx] += minf(a, 1.0)
+
+
+## True when a lake (or the sea) lies within `pad` metres of the spot.
+func _near_lake(x: float, z: float, pad: float) -> bool:
+	var c0x := floori(x / lake_spacing)
+	var c0z := floori(z / lake_spacing)
+	for i in range(c0x - 1, c0x + 2):
+		for j in range(c0z - 1, c0z + 2):
+			if _hfrac(_seed + 101, i, j) < lake_chance:
+				var rr := lerpf(lake_min_radius, lake_max_radius, _hfrac(_seed + 102, i, j))
+				var margin := minf(lake_max_radius * 1.7 + 30.0, lake_spacing * 0.5 - 1.0)
+				var lx := float(i) * lake_spacing + margin + (lake_spacing - 2.0 * margin) * _hfrac(_seed + 103, i, j)
+				var lz := float(j) * lake_spacing + margin + (lake_spacing - 2.0 * margin) * _hfrac(_seed + 104, i, j)
+				var r := rr * 1.4 + pad
+				if (x - lx) * (x - lx) + (z - lz) * (z - lz) < r * r:
+					return true
+	return false
+
+
+var _water_drawn := true
+
+
+## True when the water script is in the scene (it is what actually draws the lakes, rivers and sea).
+func _water_node_present() -> bool:
+	for n in get_tree().root.find_children("*", "Node3D", true, false):
+		if n != self and n.get("swim_enabled") != null and n.get("shallow_color") != null:
+			return true
+	return false
+
+
+func _ocean_near(x: float, z: float) -> bool:
+	for oc in ocean_centres:
+		var dx := x - oc.x
+		var dz := z - oc.y
+		var r := oc.z * 1.45
+		if dx * dx + dz * dz < r * r:
+			return true
+	return false
+
+
+func _vertex_color(wx: float, wz: float, h: float, ny: float, w: PackedFloat32Array = PackedFloat32Array()) -> Color:
 	var patch := _n_patch.get_noise_2d(wx, wz) * 0.5 + 0.5
 	var col := grass_color_a.lerp(grass_color_b, patch)
 	if oak_biome_enabled:
@@ -934,30 +1032,58 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 	if materials_enabled:
 		var m1 := _n_mat1.get_noise_2d(wx, wz)
 		var m2 := _n_mat2.get_noise_2d(wx, wz)
-		var speck := (patch - 0.5) * 0.18
-		col = col.lerp(dirt_color.lightened(speck), smoothstep(0.2, 0.42, m1) * 0.92)           # bare earth
-		col = col.lerp(dry_sand_color.lightened(speck * 0.6), smoothstep(0.38, 0.6, -m1) * 0.88)  # dry sandy flats
-		col = col.lerp(gravel_color.lightened(speck * 1.6), smoothstep(0.32, 0.52, m2) * 0.9)  # stony ground
-		col = col.lerp(clay_color.lightened(speck), smoothstep(0.46, 0.62, -m2) * 0.85)        # clay
+		var z1 := _n_zone1.get_noise_2d(wx, wz) * 0.5 + 0.5
+		var z2 := _n_zone2.get_noise_2d(wx, wz) * 0.5 + 0.5
+		var zone_dry := smoothstep(0.56, 0.68, z1)                                  # dry plains
+		var zone_dirt := smoothstep(0.56, 0.68, 1.0 - z1)                           # bare earth country
+		var zone_stone := smoothstep(0.6, 0.72, z2)                                 # stony country
+		var zone_clay := smoothstep(0.66, 0.76, 1.0 - z2) * (1.0 - zone_dirt)       # rare clay flats
+		var speck := (patch - 0.5) * 0.08
+		var a_dirt := zone_dirt * (0.55 + 0.4 * smoothstep(-0.25, 0.3, m1))         # mostly covered inside its region, grass breaking through
+		var a_dry := zone_dry * (0.5 + 0.4 * smoothstep(-0.25, 0.3, -m1))
+		var a_grav := zone_stone * (0.5 + 0.4 * smoothstep(-0.25, 0.3, m2))
+		var a_clay := zone_clay * 0.8
+		col = col.lerp(dirt_color.lightened(speck), a_dirt)                         # bare earth
+		_wmix(w, 0, a_dirt)
+		col = col.lerp(dry_sand_color.lightened(speck * 0.6), a_dry)                # dry sandy plains
+		_wmix(w, 1, a_dry)
+		col = col.lerp(gravel_color.lightened(speck * 1.6), a_grav)                 # stony ground
+		_wmix(w, 2, a_grav)
+		col = col.lerp(clay_color.lightened(speck), a_clay)                         # clay
+		_wmix(w, 0, a_clay)
 	var wet_w := 0.0
-	if water_enabled and sand_amount > 0.0:
+	var ocean := false
+	if _water_drawn and sand_amount > 0.0:
+		ocean = _ocean_near(wx, wz)
 		var sand_w := (1.0 - smoothstep(water_level + 0.3, water_level + 1.9, h)) * sand_amount
 		col = col.lerp(sand_color.darkened(0.25 * smoothstep(water_level + 0.2, water_level - 1.0, h)), sand_w)
-	if cycle_enabled and rivers != null and water_enabled:
+		_wmix(w, 11 if ocean else 10, sand_w)
+		var under := 1.0 - smoothstep(water_level - 2.2, water_level - 0.2, h)        # below the surface: the bottom of the lake or sea
+		if h < water_level - 0.15:
+			_wmix(w, 8 if ocean else 7, under)
+	if cycle_enabled and rivers != null and _water_drawn:
 		var rsurf: float = rivers.surface_at(wx, wz, 2.5)
 		if not is_nan(rsurf):
 			var wet := (1.0 - smoothstep(rsurf + 0.2, rsurf + 1.2, h)) * 0.85
 			col = col.lerp(sand_color.darkened(0.3), wet)
+			_wmix(w, 9, wet)
+			if h < rsurf - 0.15:
+				_wmix(w, 6, 1.0 - smoothstep(rsurf - 1.6, rsurf - 0.1, h))          # the river bed (only under real water)
 			wet_w = 1.0 - smoothstep(rsurf + 1.0, rsurf + 10.0, h)
 	var rock_w := 1.0 - smoothstep(rock_slope - 0.1, rock_slope + 0.1, ny)           # steep = rock
 	rock_w = maxf(rock_w, smoothstep(rock_height, rock_height + 8.0, h))             # high = rock
 	col = col.lerp(rock_color, rock_w)
-	var snow_w := smoothstep(snow_height, snow_height + 6.0, h) * smoothstep(0.45, 0.7, ny)
+	_wmix(w, 2, rock_w)
+	if not w.is_empty() and rock_w > 0.01:
+		_wmix(w, 3, rock_w * smoothstep(0.52, 0.74, _n_ridge.get_noise_2d(wx, wz) * 0.5 + 0.5) * 0.75)   # brown streaks in the grey rock
+	var snow_w := 0.0 if mountain_snow else smoothstep(snow_height, snow_height + 6.0, h) * smoothstep(0.45, 0.7, ny)
 	col = col.lerp(snow_color, snow_w)
+	var snow_out := snow_w
 	if _tint_k < 1.0:
 		col = Color.WHITE.lerp(col, _tint_k)
+	var lava_out := 0.0
 	if materials_enabled:
-		if water_enabled:
+		if _water_drawn:
 			wet_w = maxf(wet_w, 1.0 - smoothstep(water_level + 1.0, water_level + 9.0, h))
 		col = col.lerp(moss_color.lerp(grass_color_a, 0.3), clampf(rock_w * wet_w * 0.75, 0.0, 1.0))   # mossy rock by the water
 		var vi := _volcano_info(wx, wz)
@@ -965,8 +1091,22 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float) -> Color:
 			var ridge2 := _n_ridge.get_noise_2d(wx, wz) * 0.5 + 0.5
 			var ashc := ash_color.lerp(Color(0.26, 0.2, 0.18), ridge2 * 0.6)
 			col = col.lerp(ashc, vi.x * 0.95)
+			_wmix(w, 5, vi.x * 0.95 * (1.0 - ridge2 * 0.5))                          # ash on the lower slopes
+			_wmix(w, 4, vi.x * 0.95 * ridge2)                                         # black lava rock on the ridges
+			_wmix(w, 3, vi.x * 0.35 * (1.0 - ridge2))                                 # a little brown rock between
 			col = col.lerp(Color(1.0, 0.36, 0.06), clampf(vi.y, 0.0, 1.0))             # lava on the crater floor and running down the cone
-	return col
+			lava_out = clampf(vi.y, 0.0, 1.0)
+	if not w.is_empty():
+		w[12] = snow_out
+		w[13] = lava_out
+	return Color(col.r, col.g, col.b, 1.0)
+
+
+func _any_ground_texture() -> bool:
+	for t in [tex_dirt, tex_dry_grass, tex_stone, tex_rock_brown, tex_rock_black, tex_river_bed, tex_lake_bed, tex_ocean_bed, tex_river_shore, tex_lake_shore, tex_beach]:
+		if t != null:
+			return true
+	return false
 
 
 # -------------------------
@@ -1019,6 +1159,19 @@ func _generate(key: Vector2i, tier: int) -> Dictionary:
 	var colors := PackedColorArray()
 	var uvs := PackedVector2Array()
 	var hmap := PackedFloat32Array()
+	var c0 := PackedByteArray()
+	var c1 := PackedByteArray()
+	var c2 := PackedByteArray()
+	var c3 := PackedByteArray()
+	var uv2s := PackedVector2Array()
+	var wt := PackedFloat32Array()
+	if _splat:
+		c0.resize(total * 4)
+		c1.resize(total * 4)
+		c2.resize(total * 4)
+		c3.resize(total * 4)
+		uv2s.resize(total)
+		wt.resize(14)
 	verts.resize(total)
 	normals.resize(total)
 	colors.resize(total)
@@ -1035,7 +1188,17 @@ func _generate(key: Vector2i, tier: int) -> Dictionary:
 			verts[i] = Vector3(lx, h, lz)
 			normals[i] = nrm
 			uvs[i] = Vector2((ox + lx) / grass_tile_meters, (oz + lz) / grass_tile_meters)
-			colors[i] = _vertex_color(ox + lx, oz + lz, h, nrm.y)
+			if _splat:
+				wt.fill(0.0)
+				colors[i] = _vertex_color(ox + lx, oz + lz, h, nrm.y, wt)
+				var o4 := i * 4
+				var wb := [wt[0], wt[1], wt[2], wt[3], wt[4] + wt[5], wt[6], wt[7], wt[8], wt[9], wt[10], wt[11], 0.0]   # ash shares the black rock
+				for q in 12:
+					var tgt: PackedByteArray = c0 if q < 3 else (c1 if q < 6 else (c2 if q < 9 else c3))
+					tgt[o4 + (q % 3)] = int(clampf(float(wb[q]), 0.0, 1.0) * 255.0 + 0.5)
+				uv2s[i] = Vector2(wt[12], wt[13])                              # snow, lava
+			else:
+				colors[i] = _vertex_color(ox + lx, oz + lz, h, nrm.y)
 			hmap[i] = h
 
 	# Skirts: a copy of every edge vertex, hung straight down. They are hidden under the ground, and only show if the
@@ -1049,11 +1212,18 @@ func _generate(key: Vector2i, tier: int) -> Dictionary:
 			normals[di] = normals[src]
 			colors[di] = colors[src]
 			uvs[di] = uvs[src]
+			if _splat:
+				for q in 4:
+					c0[di * 4 + q] = c0[src * 4 + q]
+					c1[di * 4 + q] = c1[src * 4 + q]
+					c2[di * 4 + q] = c2[src * 4 + q]
+					c3[di * 4 + q] = c3[src * 4 + q]
+				uv2s[di] = uv2s[src]
 
 	var indices := _get_indices(res, n)
 
 	return { "verts": verts, "normals": normals, "colors": colors, "uvs": uvs, "indices": indices,
-		"hmap": hmap, "n": n, "cell": cell, "tier": tier }
+		"c0": c0, "c1": c1, "c2": c2, "c3": c3, "uv2": uv2s, "hmap": hmap, "n": n, "cell": cell, "tier": tier }
 
 
 ## Index of the k-th vertex along an edge of the grid. 0 = top (z min), 1 = bottom, 2 = left (x min), 3 = right.
@@ -1123,7 +1293,7 @@ void vertex() {
 	vec3 w = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	wp = w;
 	wn = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
-	VERTEX += NORMAL * (0.03 + 0.09 * cover);
+	VERTEX += NORMAL * (0.05 + 0.2 * cover);
 }
 
 void fragment() {
@@ -1148,19 +1318,22 @@ func set_snow_cover(v: float) -> void:
 	_snow_cover = clampf(v, 0.0, 1.0)
 	if _snow_mat == null or _material == null:
 		return
-	_snow_mat.set_shader_parameter("cover", _snow_cover)
+	var eff := maxf(_snow_cover, mountain_snow_cover if mountain_snow else 0.0)
+	_snow_mat.set_shader_parameter("cover", eff)
 	_snow_mat.set_shader_parameter("line_high", snow_line_high)
 	_snow_mat.set_shader_parameter("line_low", snow_line_low)
 	_snow_mat.set_shader_parameter("slope_limit", snow_slope_limit)
 	_snow_mat.set_shader_parameter("water_y", water_level if water_enabled else -1e5)
-	_material.next_pass = _snow_mat if _snow_cover > 0.004 else null
+	_material.next_pass = _snow_mat if eff > 0.004 else null
 
 
-func _make_material() -> StandardMaterial3D:
+func _make_material() -> Material:
 	var sh := Shader.new()
 	sh.code = SNOW_SHADER
 	_snow_mat = ShaderMaterial.new()
 	_snow_mat.shader = sh
+	if _splat:
+		return _make_splat_material()
 	var m := StandardMaterial3D.new()
 	m.vertex_color_use_as_albedo = true
 	m.vertex_color_is_srgb = true
@@ -1179,6 +1352,139 @@ func _make_material() -> StandardMaterial3D:
 			m.normal_enabled = true
 			m.normal_texture = grass_normal_texture
 			m.normal_scale = grass_normal_strength
+	return m
+
+
+const GROUND_SHADER := """
+shader_type spatial;
+render_mode cull_back;
+uniform sampler2D t_grass : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_grass_n : hint_normal, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D t_dirt : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_dry : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_stone : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_brown : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_black : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_rbed : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_lbed : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_obed : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_rshore : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_lshore : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D t_beach : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform float k[13];                 // how much the painted colour tints each layer (1 = layer has no texture)
+uniform float grass_tile = 4.0;
+uniform float flat_tile = 6.0;
+uniform float rock_tile = 9.0;
+uniform float brightness = 1.3;
+uniform float rough = 1.0;
+uniform float has_grass_n = 0.0;
+uniform float grass_n_strength = 1.0;
+uniform float lava_glow = 1.6;
+varying vec3 wpos;
+varying vec3 wnrm;
+varying vec3 cc0;
+varying vec3 cc1;
+varying vec3 cc2;
+varying vec3 cc3;
+varying vec2 sl;
+
+void vertex() {
+	wpos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	wnrm = normalize(mat3(MODEL_MATRIX) * NORMAL);
+	cc0 = CUSTOM0.rgb;
+	cc1 = CUSTOM1.rgb;
+	cc2 = CUSTOM2.rgb;
+	cc3 = CUSTOM3.rgb;
+	sl = UV2;
+}
+
+vec3 tintc(float kk, vec3 paint) {
+	if (kk > 1.5) return paint;                              // no texture in this slot: the painted colour
+	vec3 chroma = clamp(paint / max(dot(paint, vec3(0.3333)), 0.04), 0.0, 2.5);
+	return mix(vec3(1.0), chroma, kk);                       // hue from the paint, brightness from the photo
+}
+vec3 tri(sampler2D t, vec3 b, float tile) {
+	vec3 c = texture(t, wpos.xz / tile).rgb * b.y;           // from above on flat ground, from the sides on slopes: no stretching
+	if (b.x > 0.02) c += texture(t, wpos.zy / tile).rgb * b.x;
+	if (b.z > 0.02) c += texture(t, wpos.xy / tile).rgb * b.z;
+	return c;
+}
+vec3 flat_s(sampler2D t, vec3 b) {
+	return tri(t, b, flat_tile);
+}
+vec3 rock_s(sampler2D t, vec3 b) {
+	return tri(t, b, rock_tile);
+}
+
+void fragment() {
+	vec3 paint = COLOR.rgb;
+	vec3 b = pow(abs(wnrm), vec3(4.0));
+	b /= (b.x + b.y + b.z);
+	float wsum = cc0.r + cc0.g + cc0.b + cc1.r + cc1.g + cc1.b + cc2.r + cc2.g + cc2.b + cc3.r + cc3.g;
+	float norm = 1.0 / max(wsum, 1.0);
+	float g = clamp(1.0 - wsum * norm, 0.0, 1.0);
+	// grass, sampled at two scales so the repeat does not show
+	vec3 gs = texture(t_grass, wpos.xz / grass_tile).rgb * 0.6 + texture(t_grass, wpos.xz / (grass_tile * 2.7) + 0.37).rgb * 0.4;
+	vec3 acc = g * gs * mix(vec3(1.0), paint, k[0]);
+	float lum_black = 0.5;
+	if (cc0.r > 0.01) acc += cc0.r * norm * flat_s(t_dirt, b) * tintc(k[1], paint);
+	if (cc0.g > 0.01) acc += cc0.g * norm * flat_s(t_dry, b) * tintc(k[2], paint);
+	if (cc0.b > 0.01) acc += cc0.b * norm * rock_s(t_stone, b) * tintc(k[3], paint);
+	if (cc1.r > 0.01) acc += cc1.r * norm * rock_s(t_brown, b) * tintc(k[4], paint);
+	if (cc1.g > 0.01) {
+		vec3 bl = rock_s(t_black, b);
+		lum_black = dot(bl, vec3(0.33));
+		acc += cc1.g * norm * bl * tintc(k[5], paint);
+	}
+	if (cc1.b > 0.01) acc += cc1.b * norm * flat_s(t_rbed, b) * tintc(k[6], paint);
+	if (cc2.r > 0.01) acc += cc2.r * norm * flat_s(t_lbed, b) * tintc(k[7], paint);
+	if (cc2.g > 0.01) acc += cc2.g * norm * flat_s(t_obed, b) * tintc(k[8], paint);
+	if (cc2.b > 0.01) acc += cc2.b * norm * flat_s(t_rshore, b) * tintc(k[9], paint);
+	if (cc3.r > 0.01) acc += cc3.r * norm * flat_s(t_lshore, b) * tintc(k[10], paint);
+	if (cc3.g > 0.01) acc += cc3.g * norm * flat_s(t_beach, b) * tintc(k[11], paint);
+	vec3 alb = acc;
+	alb = mix(alb, paint, sl.x);                            // snow stays the painted white
+	alb *= brightness;
+	float lava = sl.y;
+	alb = mix(alb, vec3(0.06, 0.03, 0.02), lava * 0.85);
+	ALBEDO = alb;
+	ROUGHNESS = rough;
+	SPECULAR = 0.2;
+	EMISSION = vec3(1.0, 0.38, 0.07) * lava * lava_glow * (0.5 + 1.6 * clamp(1.0 - lum_black * 1.6, 0.0, 1.0));
+	if (has_grass_n > 0.5 && g > 0.1) {
+		NORMAL_MAP = texture(t_grass_n, wpos.xz / grass_tile).rgb;
+		NORMAL_MAP_DEPTH = grass_n_strength * g;
+	}
+}
+"""
+
+func _make_splat_material() -> Material:
+	var sh := Shader.new()
+	sh.code = GROUND_SHADER
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	var slots := [["t_grass", grass_texture], ["t_dirt", tex_dirt], ["t_dry", tex_dry_grass], ["t_stone", tex_stone], ["t_brown", tex_rock_brown],
+		["t_black", tex_rock_black], ["t_rbed", tex_river_bed], ["t_lbed", tex_lake_bed], ["t_obed", tex_ocean_bed],
+		["t_rshore", tex_river_shore], ["t_lshore", tex_lake_shore], ["t_beach", tex_beach]]
+	var ks := PackedFloat32Array()
+	ks.resize(13)
+	ks.fill(2.0)
+	for i in slots.size():
+		var tx = slots[i][1]
+		if tx != null:
+			m.set_shader_parameter(slots[i][0], tx)
+			ks[i] = grass_color_strength if i == 0 else ground_tint_strength
+	m.set_shader_parameter("k", ks)
+	m.set_shader_parameter("grass_tile", grass_tile_meters)
+	m.set_shader_parameter("flat_tile", ground_tile_meters)
+	m.set_shader_parameter("rock_tile", rock_tile_meters)
+	m.set_shader_parameter("brightness", grass_brightness)
+	m.set_shader_parameter("rough", grass_roughness)
+	m.set_shader_parameter("lava_glow", lava_glow)
+	if grass_normal_texture != null:
+		m.set_shader_parameter("t_grass_n", grass_normal_texture)
+		m.set_shader_parameter("has_grass_n", 1.0)
+		m.set_shader_parameter("grass_n_strength", grass_normal_strength)
 	return m
 
 
@@ -1518,7 +1824,16 @@ func _make_mesh_node(data: Dictionary, parent: Node3D) -> MeshInstance3D:
 	arrays[Mesh.ARRAY_TEX_UV] = data["uvs"]
 	arrays[Mesh.ARRAY_INDEX] = data["indices"]
 	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	if _splat and not (data["c0"] as PackedByteArray).is_empty():
+		arrays[Mesh.ARRAY_CUSTOM0] = data["c0"]
+		arrays[Mesh.ARRAY_CUSTOM1] = data["c1"]
+		arrays[Mesh.ARRAY_CUSTOM2] = data["c2"]
+		arrays[Mesh.ARRAY_CUSTOM3] = data["c3"]
+		arrays[Mesh.ARRAY_TEX_UV2] = data["uv2"]
+		var fl: int = (Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT) | (Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT) | (Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM2_SHIFT) | (Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM3_SHIFT)
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, fl)
+	else:
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	mesh.surface_set_material(0, _material)
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh

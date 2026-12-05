@@ -115,7 +115,7 @@ const PRESETS := {
 	"drizzle":   {"cloud": 0.80, "dark": 0.28, "rain": 0.22, "hail": 0.0, "snow": 0.0,  "fog": 0.15, "wind": 4.0,  "bolts": 0.0, "tornado": 0.0},
 	"rain":      {"cloud": 0.92, "dark": 0.45, "rain": 0.65, "hail": 0.0, "snow": 0.0,  "fog": 0.2,  "wind": 8.0,  "bolts": 0.0, "tornado": 0.0},
 	"storm":     {"cloud": 1.00, "dark": 0.75, "rain": 1.0,  "hail": 0.0, "snow": 0.0,  "fog": 0.25, "wind": 17.0, "bolts": 7.0, "tornado": 0.0},
-	"hail":      {"cloud": 1.00, "dark": 0.85, "rain": 0.3,  "hail": 1.0, "snow": 0.0,  "fog": 0.2,  "wind": 12.0, "bolts": 2.0, "tornado": 0.0},
+	"hail":      {"cloud": 1.00, "dark": 0.85, "rain": 0.3,  "hail": 1.0, "snow": 0.0,  "fog": 0.2,  "wind": 12.0, "bolts": 0.0, "tornado": 0.0},
 	"snow":      {"cloud": 0.85, "dark": 0.30, "rain": 0.0,  "hail": 0.0, "snow": 0.6,  "fog": 0.25, "wind": 4.0,  "bolts": 0.0, "tornado": 0.0},
 	"blizzard":  {"cloud": 1.00, "dark": 0.50, "rain": 0.0,  "hail": 0.0, "snow": 1.0,  "fog": 0.65, "wind": 22.0, "bolts": 0.0, "tornado": 0.0},
 	"windstorm": {"cloud": 0.60, "dark": 0.30, "rain": 0.0,  "hail": 0.0, "snow": 0.0,  "fog": 0.05, "wind": 27.0, "bolts": 0.0, "tornado": 0.0},
@@ -1266,7 +1266,8 @@ func _sheltered(body: Node3D) -> bool:
 # =====================================================================================================
 func _update_lightning(delta: float) -> void:
 	var rate: float = float(_cur["bolts"]) * lightning_rate
-	if lightning_enabled and rate > 0.05:
+	# lightning only comes with a thunderstorm (a storm, or the storm that spawns a tornado), never in fair weather or the tail of one
+	if lightning_enabled and rate > 0.05 and (current_weather == "storm" or current_weather == "tornado"):
 		_bolt_timer -= delta
 		if _bolt_timer <= 0.0:
 			_bolt_timer = 60.0 / rate * _rng.randf_range(0.35, 1.6)

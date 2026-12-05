@@ -12,17 +12,28 @@
 [ext_resource type="Texture2D" uid="uid://bhevcdqpvbber" path="res://grass_seamless.png" id="8_ycdy4"]
 [ext_resource type="Texture2D" uid="uid://c3bevnjgxd0af" path="res://stone.png" id="9_ycdy4"]
 [ext_resource type="Script" uid="uid://bo6n1i5qobckv" path="res://hud.gd" id="11_efxa6"]
+[ext_resource type="Texture2D" uid="uid://bwlpamlu2j0bk" path="res://dirt.png" id="14_4k2k6"]
 [ext_resource type="Script" uid="uid://be0h48u624ji8" path="res://ground.gd" id="14_vivmo"]
 [ext_resource type="Script" uid="uid://db06uymfyne32" path="res://natural_lighting.gd" id="14_w48qg"]
+[ext_resource type="Texture2D" uid="uid://d4eski7l2aqjg" path="res://grass_dry.png" id="15_0rl1p"]
 [ext_resource type="Script" uid="uid://cdbe5vb1mpobr" path="res://enemy_spawner.gd" id="16_2cqfq"]
+[ext_resource type="Texture2D" uid="uid://c7qnil3gigohk" path="res://rock_brown.png" id="16_ok6jj"]
+[ext_resource type="Texture2D" uid="uid://ovl3j7qf7qeb" path="res://rock_black.png" id="17_facbu"]
 [ext_resource type="Script" uid="uid://cqtsb3x25uwr8" path="res://sakura_trees.gd" id="17_yaehf"]
 [ext_resource type="Script" uid="uid://tapxqp2j6n0g" path="res://performance.gd" id="18_074og"]
+[ext_resource type="Texture2D" uid="uid://c36nycsu0vopy" path="res://riverbed.png" id="18_b1qrp"]
 [ext_resource type="Script" uid="uid://uy4r4djt2f2v" path="res://water.gd" id="19_82xsv"]
 [ext_resource type="Script" uid="uid://cc3lmy6dqh8qg" path="res://infinite_terrain.gd" id="19_cegan"]
+[ext_resource type="Texture2D" uid="uid://gs1thipll4wq" path="res://lakebed.png" id="19_come4"]
 [ext_resource type="Script" uid="uid://cd4jwa01fg3m7" path="res://goblin_camp.gd" id="20_82xsv"]
+[ext_resource type="Texture2D" uid="uid://nsl33purp1cx" path="res://oceanbed.png" id="20_h8e4i"]
+[ext_resource type="Texture2D" uid="uid://2x5br8hnckwt" path="res://river_shore.png" id="21_4lmeg"]
 [ext_resource type="Script" uid="uid://ct7oojd1l1sby" path="res://world_hazards.gd" id="21_ryguw"]
+[ext_resource type="Texture2D" uid="uid://0dehih672lnv" path="res://lake_shore.png" id="22_0cp0l"]
 [ext_resource type="Script" uid="uid://ddga7p5rftljs" path="res://nature_scatter.gd" id="22_d13ii"]
-[ext_resource type="Script" uid="uid://d72itdoo8wbq" path="res://loading_screen.gd" id="23_d13ii"]
+[ext_resource type="Texture2D" uid="uid://bky7rk5utyv2b" path="res://beach.png" id="23_d2t1y"]
+[ext_resource type="Script" uid="uid://dp82vb3wr83fb" path="res://player_hud.gd" id="24_1u8w0"]
+[ext_resource type="Script" uid="uid://fswauuv6uqo5" path="res://saved_worlds.gd" id="33_4k2k6"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0xm2m"]
 
@@ -52,18 +63,7 @@ shader_parameter/squint_tint_color = Color(0.35, 0.05, 0.04, 1)
 
 [sub_resource type="NavigationMesh" id="NavigationMesh_7mycd"]
 
-[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_vivmo"]
-albedo_texture = ExtResource("9_ycdy4")
-uv1_scale = Vector3(0.25, 0.25, 0.25)
-uv1_triplanar = true
-uv1_world_triplanar = true
-
-[sub_resource type="BoxMesh" id="BoxMesh_272bh"]
-material = SubResource("StandardMaterial3D_vivmo")
-
-[sub_resource type="BoxShape3D" id="BoxShape3D_5vw27"]
-
-[node name="main game" type="Node3D" unique_id=1205225603]
+[node name="main" type="Node3D" unique_id=1205225603]
 
 [node name="DayNightCycle" type="Node3D" parent="." unique_id=1911056165]
 script = ExtResource("1_074og")
@@ -126,16 +126,6 @@ mouse_filter = 2
 
 [node name="NavigationRegion3D" type="NavigationRegion3D" parent="." unique_id=193481439 groups=["player", "source geometry"]]
 navigation_mesh = SubResource("NavigationMesh_7mycd")
-
-[node name="wall" type="StaticBody3D" parent="." unique_id=2131724013]
-
-[node name="MeshInstance3D" type="MeshInstance3D" parent="wall" unique_id=1041174456]
-transform = Transform3D(115.83347, 0, 0, 0, -0.12687176, -9.996779, 0, 4.9983897, -0.25374353, 0, 5.360322, 28.262493)
-mesh = SubResource("BoxMesh_272bh")
-
-[node name="CollisionShape3D" type="CollisionShape3D" parent="wall" unique_id=2104454541]
-transform = Transform3D(115.83347, 0, 0, 0, -0.12687176, -9.996779, 0, 4.9983897, -0.25374353, 0, 5.360322, 28.262493)
-shape = SubResource("BoxShape3D_5vw27")
 
 [node name="enemy" parent="." unique_id=1990476701 instance=ExtResource("7_272bh")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 8.917671, 4.5, -10.791424)
@@ -200,6 +190,17 @@ moon = NodePath("../moon")
 script = ExtResource("14_vivmo")
 player = NodePath("../Player")
 grass_texture = ExtResource("8_ycdy4")
+tex_dirt = ExtResource("14_4k2k6")
+tex_dry_grass = ExtResource("15_0rl1p")
+tex_stone = ExtResource("9_ycdy4")
+tex_rock_brown = ExtResource("16_ok6jj")
+tex_rock_black = ExtResource("17_facbu")
+tex_river_bed = ExtResource("18_b1qrp")
+tex_lake_bed = ExtResource("19_come4")
+tex_ocean_bed = ExtResource("20_h8e4i")
+tex_river_shore = ExtResource("21_4lmeg")
+tex_lake_shore = ExtResource("22_0cp0l")
+tex_beach = ExtResource("23_d2t1y")
 
 [node name="enemy spawner" type="Node3D" parent="." unique_id=1234266323]
 script = ExtResource("16_2cqfq")
@@ -232,5 +233,18 @@ script = ExtResource("21_ryguw")
 [node name="nature scatter" type="Node3D" parent="." unique_id=62231508]
 script = ExtResource("22_d13ii")
 
-[node name="loading screen" type="CanvasLayer" parent="." unique_id=1246256862]
-script = ExtResource("23_d13ii")
+[node name="saved worlds" type="CanvasLayer" parent="." unique_id=1246256862]
+script = ExtResource("33_4k2k6")
+
+[node name="player hud" type="CanvasLayer" parent="." unique_id=62232719]
+script = ExtResource("24_1u8w0")
+open_action = null
+open_key = null
+mana_color = null
+xp_color = null
+apply_stats_on_start = null
+margin = null
+bar_width = null
+autosave_seconds = null
+pause_menu_enabled = null
+title_scene = null

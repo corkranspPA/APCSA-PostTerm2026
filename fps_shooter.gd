@@ -9,6 +9,10 @@ extends Node3D
 @export var mag_size := 10
 @export var reserve_ammo := 18
 @export var reload_time := 2.0
+@export_group("Mana (replaces ammo)")
+@export var use_mana := true                 # shots cost mana from PlayerStats instead of ammo; there is nothing to reload
+@export var mana_cost := 10.0                # mana per shot (spells can cost different amounts)
+@export_group("")
 @export var bullet_spread := 0.018
 @export var ads_spread := 0.004
 
@@ -39,6 +43,7 @@ var can_shoot := true
 var reloading := false
 var shoot_cooldown := 0.0
 var player
+var _stats: Node
 var hip_rotation := Vector3.ZERO
 
 @onready var camera := get_node_or_null(camera_path) as Camera3D
@@ -46,6 +51,9 @@ var hip_rotation := Vector3.ZERO
 
 func _ready() -> void:
 	current_ammo = mag_size
+	_stats = get_tree().root.get_node_or_null("PlayerStats")
+	if _stats == null and use_mana:
+		_stats = GameUI.stats(get_tree())
 	hip_rotation = rotation
 	if camera == null:
 		push_error("Camera path is broken. Fix camera_path in Inspector.")
@@ -56,6 +64,11 @@ func _process(delta: float) -> void:
 	if camera == null:
 		return
 	handle_ads(delta)
+	if use_mana and _stats != null:
+		# the ammo counters now just mirror the mana bar (shots left), so any HUD that reads them still lines up
+		current_ammo = int(_stats.mana / maxf(_stats.cost_of(mana_cost), 0.01))
+		mag_size = maxi(int(_stats.max_mana / maxf(_stats.cost_of(mana_cost), 0.01)), 1)
+		reserve_ammo = 0
 	if shoot_cooldown > 0.0:
 		shoot_cooldown -= delta
 	if automatic:
@@ -85,7 +98,10 @@ func _process(delta: float) -> void:
 		rotation.z = lerp(rotation.z, hip_rotation.z, delta * ads_speed)
 
 func shoot() -> void:
-	if current_ammo <= 0:
+	if use_mana and _stats != null:
+		if not _stats.has_mana(mana_cost):
+			return
+	elif current_ammo <= 0:
 		reload()
 		return
 	if not can_shoot or reloading:
@@ -93,7 +109,10 @@ func shoot() -> void:
 	if camera == null or muzzle == null or bullet_scene == null:
 		return
 	can_shoot = false
-	current_ammo -= 1
+	if use_mana and _stats != null:
+		_stats.spend_mana(mana_cost)
+	else:
+		current_ammo -= 1
 	shoot_cooldown = fire_rate
 
 	# raycast from camera center to find what crosshair is pointing at
@@ -131,6 +150,8 @@ func shoot() -> void:
 
 	# always spawn visually from the muzzle
 	var bullet = bullet_scene.instantiate()
+	if _stats != null and "damage" in bullet:
+		bullet.damage *= _stats.get_stat("damage") / float(_stats.stat_defs["damage"]["base"])    # the damage stat scales every shot
 	bullet.launch(muzzle.global_position, direction, player)
 	get_tree().root.add_child(bullet)
 
@@ -139,6 +160,8 @@ func shoot() -> void:
 		can_shoot = true
 
 func reload() -> void:
+	if use_mana:
+		return
 	if reloading:
 		return
 	if current_ammo >= mag_size:

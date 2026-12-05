@@ -33,7 +33,17 @@ extends Node3D
 @export_group("Rivers and waterfalls")
 @export var river_view_distance := 900.0               # rivers, ponds and waterfalls this close to you are drawn
 @export var current_strength := 1.0                    # how hard a river pushes you downstream (0 = none)
+@export_range(0.0, 2.0) var river_fullness := 1.0          # 0 = thin flat ribbon, 1 = full rivers that fill their banks with a crowned, rolling surface
+@export_range(0.0, 2.0) var waterfall_fullness := 1.0      # 0 = a single flat sheet, 1 = thick layered falls with rippling, bulging water
 @export var waterfall_mist := true                     # mist and spray where a river drops over a cliff, and bubbles at springs
+@export_group("Ice")
+@export var freezing := true                            # cold turns the water to ice: lakes, ponds, rivers and the sea freeze over once snow has settled
+@export_range(0.0, 1.0) var freeze_snow_level := 0.45  # how much snow on the ground it takes before the water starts to freeze (0 = freezes at the first snowflake)
+@export var freeze_seconds := 25.0                     # how long the freezing (and thawing) takes
+@export var force_ice := false                        # tick this to keep everything frozen, for testing
+@export var ice_color := Color(0.72, 0.87, 0.95)
+@export var ice_walkable := true                      # you can walk on frozen lakes and the sea
+@export_group("Flow")
 @export var flow_response := 25.0                      # seconds the rivers and lakes take to rise and fall after rain or snowmelt
 @export var rain_raises_water := true                  # rain, wet soil and melting snow swell the rivers and raise the lakes a little
 
@@ -54,6 +64,8 @@ uniform float clarity = 0.9;
 uniform float wave = 1.0;
 uniform float rain = 0.0;
 uniform float tm = 0.0;
+uniform float ice = 0.0;
+uniform vec3 ice_color : source_color = vec3(0.72, 0.87, 0.95);
 
 varying vec2 wpos;
 varying float vdist;
@@ -74,6 +86,7 @@ void fragment() {
 	float far_fade = 1.0 - smoothstep(60.0, 900.0, vdist);
 	float w1 = wave * (0.55 + 0.45 * far_fade);
 	vec3 nrm = normalize(vec3((n1.xy * 0.8 + n2.xy * 0.6) * w1 + n3.xy * (0.25 + rain * 0.9) * far_fade * (0.4 + wave * 0.6), 1.0));
+	nrm = normalize(mix(nrm, vec3(0.0, 0.0, 1.0), ice * 0.85));       // ice is flat
 	NORMAL_MAP = nrm * 0.5 + 0.5;
 	NORMAL_MAP_DEPTH = 1.0;
 
@@ -99,6 +112,12 @@ void fragment() {
 	SPECULAR = 0.6;
 	METALLIC = 0.0;
 	ALPHA = clamp(mix(0.0, 0.93, 1.0 - exp(-thick * (1.2 + (1.0 - clarity) * 3.0))) + foam * 0.7, 0.0, 1.0);
+	float crack = texture(normal_b, wpos / 7.0).x * 0.6 + texture(normal_a, wpos / 2.3).x * 0.4;
+	vec3 icol = mix(ice_color * 0.85, vec3(0.96, 0.98, 1.0), smoothstep(0.35, 0.75, crack));
+	ALBEDO = mix(ALBEDO, icol, ice);
+	ROUGHNESS = mix(ROUGHNESS, 0.16, ice);
+	SPECULAR = mix(SPECULAR, 0.85, ice);
+	ALPHA = mix(ALPHA, 0.95, ice);
 }
 """
 
@@ -114,6 +133,8 @@ uniform vec3 deep_color : source_color = vec3(0.02, 0.13, 0.27);
 uniform vec3 foam_color : source_color = vec3(0.92, 0.96, 1.0);
 uniform float clarity = 0.9;
 uniform float tm = 0.0;
+uniform float ice = 0.0;
+uniform vec3 ice_color : source_color = vec3(0.72, 0.87, 0.95);
 uniform float flow = 1.0;
 uniform float rise = 0.0;
 uniform float still = 0.0;
@@ -145,6 +166,7 @@ void fragment() {
 	vec3 n3 = texture(normal_a, a3).xyz * 2.0 - 1.0;
 	float far_fade = 1.0 - smoothstep(60.0, 500.0, v_vdist);
 	vec3 nrm = normalize(vec3((n1.xy * 0.9 + n2.xy * 0.7) * (0.8 + v_steep * 1.4) + n3.xy * 0.3 * far_fade, 1.0));
+	nrm = normalize(mix(nrm, vec3(0.0, 0.0, 1.0), ice * 0.85));
 	NORMAL_MAP = nrm * 0.5 + 0.5;
 	NORMAL_MAP_DEPTH = 1.0;
 
@@ -171,6 +193,11 @@ void fragment() {
 	float a = clamp(1.0 - exp(-thick * (1.4 + (1.0 - clarity) * 3.0)), 0.0, 1.0);
 	float head = mix(smoothstep(0.0, 14.0, along), 1.0, still);                  // the spring end of a river fades in instead of ending in a hard edge
 	ALPHA = clamp((mix(0.0, 0.92, a) + foam * 0.7) * mix(1.0, edge, 0.85) * head, 0.0, 1.0);
+	float crack = texture(normal_b, vec2(lat * 1.3, along * 0.14)).x;
+	vec3 icol = mix(ice_color * 0.85, vec3(0.96, 0.98, 1.0), smoothstep(0.35, 0.75, crack));
+	ALBEDO = mix(ALBEDO, icol, ice);
+	ROUGHNESS = mix(ROUGHNESS, 0.16, ice);
+	ALPHA = mix(ALPHA, 0.95 * mix(1.0, edge, 0.6) * head, ice);
 }
 """
 
@@ -182,6 +209,12 @@ uniform vec3 tint : source_color = vec3(0.62, 0.8, 0.9);
 uniform float tm = 0.0;
 uniform float flow = 1.0;
 uniform float big = 0.0;
+uniform float thick = 0.0;
+void vertex() {
+	float n = textureLod(streak, vec2(UV.x * 1.7, UV.y * 0.08 - tm * 0.9 * flow), 0.0).r;
+	float n2 = textureLod(streak, vec2(UV.x * 3.1 + 0.4, UV.y * 0.05 - tm * 0.6 * flow), 0.0).r;
+	VERTEX += NORMAL * ((n - 0.5) * 0.5 + (n2 - 0.5) * 0.3) * thick * (0.5 + big);
+}
 void fragment() {
 	float x = UV.x;
 	float y = UV.y;
@@ -276,6 +309,9 @@ var _mist: Array = []                                   # pooled GPUParticles3D
 var _bubbles: Array = []
 var _flow := 1.0
 var _prev_snow := 0.0
+var ice_amount := 0.0                                  # 0 = open water, 1 = solid ice
+var _ice_body: StaticBody3D
+var _ice_target := 0.0
 var _melt := 0.0
 ## How strongly the rivers are running (1 = normal; more after rain and snowmelt) and how far the water has risen (metres).
 var flow_amount := 1.0
@@ -360,6 +396,7 @@ func _apply_colours() -> void:
 	_mat.set_shader_parameter("deep_color", deep_color)
 	_mat.set_shader_parameter("foam_color", foam_color)
 	_mat.set_shader_parameter("clarity", clarity)
+	_mat.set_shader_parameter("ice_color", ice_color)
 
 
 func _make_overlay() -> void:
@@ -394,6 +431,7 @@ func _process(delta: float) -> void:
 		return
 	_update_flow(delta)
 	_level = float(terrain.get("water_level")) + water_rise
+	_update_ice(delta)
 
 	var cam := get_viewport().get_camera_3d()
 	var cp := cam.global_position if cam else (player.global_position if player else Vector3.ZERO)
@@ -428,6 +466,39 @@ func _process(delta: float) -> void:
 		_under_mat.set_shader_parameter("depth_k", clampf((lv - cp.y) / 25.0, 0.0, 1.0))
 
 
+func _update_ice(delta: float) -> void:
+	var target := 0.0
+	if freezing and weather != null and is_instance_valid(weather):
+		var sc = weather.get("snow_cover")
+		var snow := clampf(float(sc), 0.0, 1.0) if sc != null else 0.0
+		target = smoothstep(freeze_snow_level, minf(freeze_snow_level + 0.2, 1.0), snow) if snow > 0.0 else 0.0
+	if force_ice:
+		target = 1.0
+	ice_amount = move_toward(ice_amount, target, delta / maxf(freeze_seconds, 0.1))
+	_mat.set_shader_parameter("ice", ice_amount)
+	for m in [_river_mat, _pond_mat]:
+		if m != null:
+			m.set_shader_parameter("ice", ice_amount)
+	if _river_mat != null:
+		_river_mat.set_shader_parameter("still", ice_amount)             # a frozen river stops flowing
+	# a solid plate at the water level so you can walk on the lakes and the sea
+	var solid := ice_walkable and ice_amount > 0.85
+	if _ice_body == null:
+		_ice_body = StaticBody3D.new()
+		_ice_body.top_level = true
+		var cs := CollisionShape3D.new()
+		var box := BoxShape3D.new()
+		box.size = Vector3(500.0, 2.0, 500.0)
+		cs.shape = box
+		_ice_body.add_child(cs)
+		add_child(_ice_body)
+	_ice_body.process_mode = Node.PROCESS_MODE_INHERIT if solid else Node.PROCESS_MODE_DISABLED
+	_ice_body.visible = solid
+	var cam := get_viewport().get_camera_3d()
+	if cam != null:
+		_ice_body.global_position = Vector3(snappedf(cam.global_position.x, 64.0), _level - 1.02, snappedf(cam.global_position.z, 64.0))
+
+
 func _process_rivers(delta: float, cp: Vector3) -> void:
 	_river_timer -= delta
 	if _river_timer <= 0.0 and Vector2(cp.x - _river_pos.x, cp.z - _river_pos.z).length() > 25.0 or _river_timer < -3.0:
@@ -449,6 +520,12 @@ func _process_rivers(delta: float, cp: Vector3) -> void:
 
 func _physics_process(delta: float) -> void:
 	if not swim_enabled or terrain == null or not _on:
+		return
+	if ice_walkable and ice_amount > 0.85:
+		player_swimming = false
+		player_diving = false
+		if player != null and player.get("in_water") != null:
+			player.set("in_water", false)
 		return
 	if player != null and player is CharacterBody3D:
 		player_swimming = _swim(player as CharacterBody3D, delta, true)
@@ -680,6 +757,8 @@ func _make_river_materials() -> void:
 	_fall_mat.set_shader_parameter("streak", streak_tex)
 	_fall_big_mat = _fall_mat.duplicate() as ShaderMaterial
 	_fall_big_mat.set_shader_parameter("big", 1.0)
+	_fall_mat.set_shader_parameter("thick", waterfall_fullness)
+	_fall_big_mat.set_shader_parameter("thick", waterfall_fullness)
 	var fo := Shader.new()
 	fo.code = FOAM_SHADER
 	_foam_mat = ShaderMaterial.new()
@@ -698,6 +777,7 @@ func _make_river_materials() -> void:
 		m.set_shader_parameter("deep_color", deep_color)
 		m.set_shader_parameter("foam_color", foam_color)
 		m.set_shader_parameter("clarity", clarity)
+		m.set_shader_parameter("ice_color", ice_color)
 
 
 func _make_particles() -> void:
@@ -891,6 +971,8 @@ func _ribbon_mesh(rv: Dictionary) -> ArrayMesh:
 	var cols := PackedColorArray()
 	var idx := PackedInt32Array()
 	var dist := 0.0
+	const NC := 7                                           # columns across the river
+	var fill := river_fullness
 	for i in n:
 		var p := Vector2(xs[i], zs[i])
 		var tan := Vector2.ZERO
@@ -900,25 +982,27 @@ func _ribbon_mesh(rv: Dictionary) -> ArrayMesh:
 			tan += Vector2(xs[i + 1], zs[i + 1]) - p
 		tan = tan.normalized()
 		var nr := Vector2(-tan.y, tan.x)
-		var w: float = hws[i] + 0.8
+		var w: float = hws[i] + 0.8 + 0.9 * fill
 		var dy := 0.0
 		if i < n - 1:
 			dy = (ys[i + 1] - ys[i]) / maxf(Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length(), 0.1)
 		var nrm := Vector3(-dy * tan.x, 1.0, -dy * tan.y).normalized()
 		var col := Color(nr.x * 0.5 + 0.5, nr.y * 0.5 + 0.5, sts[i], clampf(float(hws[i]) / 12.0, 0.0, 1.0))
-		verts.append(Vector3(p.x + nr.x * w, ys[i], p.y + nr.y * w))
-		verts.append(Vector3(p.x - nr.x * w, ys[i], p.y - nr.y * w))
-		norms.append(nrm)
-		norms.append(nrm)
-		uvs.append(Vector2(-1.0, dist))
-		uvs.append(Vector2(1.0, dist))
-		cols.append(col)
-		cols.append(col)
+		var crown := minf(0.1 + float(hws[i]) * 0.05, 0.45) * fill            # the middle stands a little proud, like moving water
+		for k in NC:
+			var u := lerpf(-1.0, 1.0, float(k) / float(NC - 1))
+			var yy := ys[i] + 0.12 * fill + crown * (1.0 - u * u)
+			verts.append(Vector3(p.x + nr.x * w * u, yy, p.y + nr.y * w * u))
+			norms.append(nrm)
+			uvs.append(Vector2(u, dist))
+			cols.append(col)
 		if i < n - 1:
 			dist += Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length()
-			var a := i * 2
 			if not skip.has(i):
-				idx.append_array(PackedInt32Array([a, a + 1, a + 2, a + 1, a + 3, a + 2]))
+				for k in NC - 1:
+					var a2 := i * NC + k
+					var b2 := (i + 1) * NC + k
+					idx.append_array(PackedInt32Array([a2, a2 + 1, b2, a2 + 1, b2 + 1, b2]))
 	var arr := []
 	arr.resize(Mesh.ARRAY_MAX)
 	arr[Mesh.ARRAY_VERTEX] = verts
@@ -999,62 +1083,69 @@ func _make_cliff_nodes(c: Array) -> Array:
 		s += 0.25
 	var big := drop >= 6.0
 	var rows := clampi(int(drop * 2.0), 8, 30)
-	var verts := PackedVector3Array()
-	var norms := PackedVector3Array()
-	var uvs := PackedVector2Array()
-	var cols := PackedColorArray()
-	var idx := PackedInt32Array()
-	var cols_n := 5
-	var prev_s := 0.0
-	for r in rows + 1:
-		var t := float(r) / float(rows)
-		var y := ly - drop * t
-		# where the ground surface is at this height (first place along the line where it has dropped to y)
-		var xg := s1
-		for i in range(1, ss.size()):
-			if gs[i] <= y + 0.12 and ss[i] >= -0.3:
-				var g0 := gs[i - 1]
-				var g1 := gs[i]
-				var f := 0.0 if absf(g0 - g1) < 0.001 else clampf((g0 - y - 0.12) / (g0 - g1), 0.0, 1.0)
-				xg = lerpf(ss[i - 1], ss[i], f)
-				break
-		var gap := 0.28
-		if big:
-			gap += 0.4 + clampf(sqrt(drop * t) * 0.34, 0.0, 1.5) * smoothstep(0.0, 0.25, t)
-		else:
-			gap += 0.08
-		var sx := maxf(xg, prev_s - 0.05) + gap if r > 0 else 0.0
-		prev_s = sx - gap if r > 0 else 0.0
-		var w := hw + 0.5 + (hw * 0.18 * t if big else 0.0)
-		var along := drop * t
-		for k in cols_n:
-			var u := lerpf(-1.0, 1.0, float(k) / float(cols_n - 1))
-			var q := lip + d * sx + nr * (u * w)
-			verts.append(Vector3(q.x, y + water_rise, q.y))
-			norms.append(Vector3(d.x, 0.35, d.y).normalized())
-			uvs.append(Vector2(u, along))
-			cols.append(Color.WHITE)
-		if r > 0:
-			for k in cols_n - 1:
-				var a := (r - 1) * cols_n + k
-				var b := r * cols_n + k
-				idx.append_array(PackedInt32Array([a, a + 1, b, a + 1, b + 1, b]))
-	var arr := []
-	arr.resize(Mesh.ARRAY_MAX)
-	arr[Mesh.ARRAY_VERTEX] = verts
-	arr[Mesh.ARRAY_NORMAL] = norms
-	arr[Mesh.ARRAY_TEX_UV] = uvs
-	arr[Mesh.ARRAY_COLOR] = cols
-	arr[Mesh.ARRAY_INDEX] = idx
-	var m := ArrayMesh.new()
-	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
-	var mi := MeshInstance3D.new()
-	mi.mesh = m
-	mi.material_override = _fall_big_mat if big else _fall_mat
-	mi.top_level = true
-	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(mi)
-	out.append(mi)
+	var cols_n := 11
+	var layers := 1 + int(round(waterfall_fullness * 1.6))
+	var fw := 1.0 + 0.22 * waterfall_fullness
+	for L in layers:
+		var verts := PackedVector3Array()
+		var norms := PackedVector3Array()
+		var uvs := PackedVector2Array()
+		var cols := PackedColorArray()
+		var idx := PackedInt32Array()
+		var prev_s := 0.0
+		for r in rows + 1:
+			var t := float(r) / float(rows)
+			var y := ly - drop * t
+			# where the ground surface is at this height (first place along the line where it has dropped to y)
+			var xg := s1
+			for i in range(1, ss.size()):
+				if gs[i] <= y + 0.12 and ss[i] >= -0.3:
+					var g0 := gs[i - 1]
+					var g1 := gs[i]
+					var f := 0.0 if absf(g0 - g1) < 0.001 else clampf((g0 - y - 0.12) / (g0 - g1), 0.0, 1.0)
+					xg = lerpf(ss[i - 1], ss[i], f)
+					break
+			var gap := 0.28
+			if big:
+				gap += 0.4 + clampf(sqrt(drop * t) * 0.34, 0.0, 1.5) * smoothstep(0.0, 0.25, t)
+			else:
+				gap += 0.08
+			var sx := maxf(xg, prev_s - 0.05) + gap if r > 0 else 0.0
+			var lo := float(L) * (0.3 + 0.12 * waterfall_fullness)                       # each extra layer stands a little further out
+			prev_s = sx - gap if r > 0 else 0.0
+			var w := (hw + 0.5 + (hw * 0.18 * t if big else 0.0)) * (fw - 0.05 * float(L)) if L < 2 else (hw + 0.5) * fw * 0.8
+			var along := drop * t
+			for k in cols_n:
+				var u := lerpf(-1.0, 1.0, float(k) / float(cols_n - 1))
+				var bulge := (1.0 - u * u) * waterfall_fullness * (0.15 + (clampf(sqrt(drop * t) * 0.16, 0.0, 0.9) if big else 0.05))
+				var q := lip + d * (sx + lo + bulge) + nr * (u * w)
+				verts.append(Vector3(q.x, y + water_rise, q.y))
+				norms.append(Vector3(d.x, 0.35, d.y).normalized())
+				uvs.append(Vector2(u, along))
+				cols.append(Color.WHITE)
+			if r > 0:
+				for k in cols_n - 1:
+					var a := (r - 1) * cols_n + k
+					var b := r * cols_n + k
+					idx.append_array(PackedInt32Array([a, a + 1, b, a + 1, b + 1, b]))
+		var arr := []
+		arr.resize(Mesh.ARRAY_MAX)
+		arr[Mesh.ARRAY_VERTEX] = verts
+		arr[Mesh.ARRAY_NORMAL] = norms
+		arr[Mesh.ARRAY_TEX_UV] = uvs
+		arr[Mesh.ARRAY_COLOR] = cols
+		arr[Mesh.ARRAY_INDEX] = idx
+		var m := ArrayMesh.new()
+		m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+		var mi := MeshInstance3D.new()
+		mi.mesh = m
+		mi.material_override = _fall_big_mat if big else _fall_mat
+		mi.sorting_offset = float(L) * 0.1
+		mi.top_level = true
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(mi)
+		out.append(mi)
+
 	# the foam pool where the water lands
 	var fr := hw * 1.7 + 2.0 + (drop * 0.12 if big else 0.0)
 	var fm := ArrayMesh.new()
