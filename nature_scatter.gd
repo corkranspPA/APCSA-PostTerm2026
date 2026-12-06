@@ -39,6 +39,11 @@ extends Node3D
 @export var spawn_clear_radius := 14.0                   # nothing is placed this close to the world's middle (where you start)
 @export var tree_collision := true
 @export var rock_collision := true
+@export var stone_rocks := true                           # stony ground is covered with real rocks and stones
+@export var stone_rock_extra := 40                         # up to this many extra rocks per square on fully stony ground
+@export var stone_min_size := 0.6
+@export var stone_max_size := 3.0
+@export var small_rock_collision_size := 0.9               # rocks bigger than this have collision
 
 var _seed := 0
 var _cells := {}                                          # Vector2i -> Node3D
@@ -389,6 +394,8 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 				continue
 			if terrain.call("is_wet_at", x, z, 2.5):
 				continue
+			if terrain.has_method("stone_at") and float(terrain.call("stone_at", x, z)) > 0.3:
+				continue                                         # trees don't grow on stone
 			var h: float = terrain.call("height_at", x, z)
 			var sl := absf(float(terrain.call("height_at", x + 1.5, z)) - float(terrain.call("height_at", x - 1.5, z))) + absf(float(terrain.call("height_at", x, z + 1.5)) - float(terrain.call("height_at", x, z - 1.5)))
 			if sl > 1.6 or h > 60.0:
@@ -437,6 +444,15 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 			if rng.randf() < 0.2:
 				s *= 1.8
 			_place_rock(x, z, s, rng, per_rock, body, false, boulders)
+		if stone_rocks and terrain.has_method("stone_at"):
+			var st := float(terrain.call("stone_at", cc.x, cc.y))
+			if st > 0.15:
+				for n in int(round(st * float(stone_rock_extra))):
+					var x := x0 + rng.randf() * cell_size
+					var z := z0 + rng.randf() * cell_size
+					if float(terrain.call("stone_at", x, z)) < 0.25:
+						continue
+					_place_rock(x, z, rng.randf_range(stone_min_size, stone_max_size), rng, per_rock, body, false, boulders)
 		if rng.randf() < boulder_chance * rock_density:
 			var x := x0 + rng.randf() * cell_size
 			var z := z0 + rng.randf() * cell_size
@@ -486,7 +502,7 @@ func _place_rock(x: float, z: float, s: float, rng: RandomNumberGenerator, per_r
 	basis = basis.scaled(Vector3(s, s * squash, s))
 	var sink := aabb.position.y * s * squash + aabb.size.y * s * squash * 0.18      # sits a little into the ground
 	(per_rock[vi] as Array).append(Transform3D(basis, Vector3(x, h - sink, z)))
-	if rock_collision and s > 2.2:
+	if rock_collision and s > small_rock_collision_size:
 		var cs := CollisionShape3D.new()
 		var sp := SphereShape3D.new()
 		sp.radius = maxf(aabb.size.x, aabb.size.z) * s * 0.42

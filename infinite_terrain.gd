@@ -678,6 +678,8 @@ func _ft_try(x: float, z: float, yaw: float, sr: float, hr: float, keep_r: float
 		return none                                                  # no tree whose roots would be at the water's edge
 	if terrain.has_method("is_wet_at") and terrain.call("is_wet_at", x, z, 3.0):
 		return none                                                  # nor in or beside a river or pond
+	if terrain.has_method("stone_at") and terrain.call("stone_at", x, z) > 0.3:
+		return none                                                  # nor on stone
 	var sx: float = hxp - hxm
 	var sz: float = hzp - hzm
 	var slope_t := sqrt(sx * sx + sz * sz) / 4.0

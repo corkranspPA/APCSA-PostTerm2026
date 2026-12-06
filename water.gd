@@ -15,6 +15,7 @@ extends Node3D
 @export var foam_color := Color(0.92, 0.96, 1.0)
 @export var clarity := 0.9                              # lower = murkier water, you see less of the bottom
 @export var wave_scale := 1.0                           # ripple strength (the wind adds to it)
+@export var ocean_view_distance := 1600.0                # the sea / lake sheet fades out beyond this distance. Nothing is drawn as water far away
 @export var surface_size := 20000.0                     # the water sheet is this big and follows you, so oceans reach the horizon
 
 @export_group("Swimming")
@@ -33,6 +34,7 @@ extends Node3D
 @export_group("Rivers and waterfalls")
 @export var river_view_distance := 900.0               # rivers, ponds and waterfalls this close to you are drawn
 @export var current_strength := 1.0                    # how hard a river pushes you downstream (0 = none)
+@export var floating_gap := 4.0                         # water hanging more than this many metres above the ground (air underneath) is removed
 @export_range(0.0, 2.0) var river_fullness := 1.0          # 0 = thin flat ribbon, 1 = full rivers that fill their banks with a crowned, rolling surface
 @export_range(0.0, 2.0) var waterfall_fullness := 1.0      # 0 = a single flat sheet, 1 = thick layered falls with rippling, bulging water
 @export var waterfall_mist := true                     # mist and spray where a river drops over a cliff, and bubbles at springs
@@ -65,6 +67,7 @@ uniform float wave = 1.0;
 uniform float rain = 0.0;
 uniform float tm = 0.0;
 uniform float ice = 0.0;
+uniform float view_limit = 1600.0;
 uniform vec3 ice_color : source_color = vec3(0.72, 0.87, 0.95);
 
 varying vec2 wpos;
@@ -83,7 +86,7 @@ void fragment() {
 	vec3 n1 = texture(normal_a, u1).xyz * 2.0 - 1.0;
 	vec3 n2 = texture(normal_b, u2).xyz * 2.0 - 1.0;
 	vec3 n3 = texture(normal_a, u3).xyz * 2.0 - 1.0;
-	float far_fade = 1.0 - smoothstep(60.0, 900.0, vdist);
+	float far_fade = 1.0 - smoothstep(60.0, 900.0, length(VERTEX));
 	float w1 = wave * (0.55 + 0.45 * far_fade);
 	vec3 nrm = normalize(vec3((n1.xy * 0.8 + n2.xy * 0.6) * w1 + n3.xy * (0.25 + rain * 0.9) * far_fade * (0.4 + wave * 0.6), 1.0));
 	nrm = normalize(mix(nrm, vec3(0.0, 0.0, 1.0), ice * 0.85));       // ice is flat
@@ -118,6 +121,7 @@ void fragment() {
 	ROUGHNESS = mix(ROUGHNESS, 0.16, ice);
 	SPECULAR = mix(SPECULAR, 0.85, ice);
 	ALPHA = mix(ALPHA, 0.95, ice);
+	ALPHA *= 1.0 - smoothstep(view_limit * 0.7, view_limit, length(VERTEX));     // no sea drawn far away
 }
 """
 
@@ -376,7 +380,8 @@ func _make_surface() -> void:
 	_mat.set_shader_parameter("normal_b", _noise_b)
 	_apply_colours()
 	var pm := PlaneMesh.new()
-	pm.size = Vector2(surface_size, surface_size)
+	var ssz := minf(surface_size, ocean_view_distance * 2.6)
+	pm.size = Vector2(ssz, ssz)
 	pm.subdivide_width = 0
 	pm.subdivide_depth = 0
 	_mesh = MeshInstance3D.new()
@@ -397,6 +402,7 @@ func _apply_colours() -> void:
 	_mat.set_shader_parameter("foam_color", foam_color)
 	_mat.set_shader_parameter("clarity", clarity)
 	_mat.set_shader_parameter("ice_color", ice_color)
+	_mat.set_shader_parameter("view_limit", ocean_view_distance)
 
 
 func _make_overlay() -> void:
@@ -982,7 +988,7 @@ func _ribbon_mesh(rv: Dictionary) -> ArrayMesh:
 			tan += Vector2(xs[i + 1], zs[i + 1]) - p
 		tan = tan.normalized()
 		var nr := Vector2(-tan.y, tan.x)
-		var w: float = hws[i] + 0.8 + 0.9 * fill
+		var w: float = hws[i] + 1.6 + 0.9 * fill
 		var dy := 0.0
 		if i < n - 1:
 			dy = (ys[i + 1] - ys[i]) / maxf(Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length(), 0.1)
@@ -998,7 +1004,10 @@ func _ribbon_mesh(rv: Dictionary) -> ArrayMesh:
 			cols.append(col)
 		if i < n - 1:
 			dist += Vector2(xs[i + 1] - xs[i], zs[i + 1] - zs[i]).length()
-			if not skip.has(i):
+			var hy: float = float(terrain.call("height_at", xs[i], zs[i]))
+			var hy2: float = float(terrain.call("height_at", xs[i + 1], zs[i + 1]))
+			var floating: bool = ys[i] - hy > floating_gap and ys[i + 1] - hy2 > floating_gap       # water over thin air: drop it
+			if not skip.has(i) and not floating:
 				for k in NC - 1:
 					var a2 := i * NC + k
 					var b2 := (i + 1) * NC + k
@@ -1020,8 +1029,10 @@ func _disc_mesh(pd: Dictionary) -> ArrayMesh:
 	var cx: float = pd["x"]
 	var cz: float = pd["z"]
 	var y: float = pd["level"]
-	var r: float = float(pd["r"]) + 0.8
+	var r: float = float(pd["r"]) + 2.0                    # fills right up to the bank
 	var seg := 28
+	if y - float(terrain.call("height_at", cx, cz)) > floating_gap:
+		return ArrayMesh.new()                                 # hanging over air
 	var verts := PackedVector3Array()
 	var norms := PackedVector3Array()
 	var uvs := PackedVector2Array()

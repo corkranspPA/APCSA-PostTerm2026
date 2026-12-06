@@ -31,7 +31,7 @@ extends Node3D
 @export var wall_panel_length := 4.5
 @export var campfire_light := true
 @export var props_enabled := true                       # extra camp detail: barrels, crates, weapon racks, drying meat, bedrolls, bones, torches, banners, cooking pot
-@export_range(0.0, 3.0) var prop_density := 1.0        # how much extra detail each camp gets
+@export_range(0.0, 3.0) var prop_density := 1.5        # how much extra detail each camp gets
 @export_group("Goblins")
 @export var goblins_small := Vector2i(2, 3)            # goblins in a small / medium / large camp (min, max)
 @export var goblins_medium := Vector2i(4, 5)
@@ -242,13 +242,20 @@ func _build(key: Vector2i, site: PackedFloat32Array) -> void:
 		var probe := _straw.instantiate() as Node3D
 		var ab := _aabb(probe)
 		probe.free()
-		var tile := maxf(maxf(ab.size.x, ab.size.z) * straw_scale, 1.0)
-		var n := clampi(ceili(radius * 2.0 / tile), 2, 7)
+		var base := maxf(maxf(ab.size.x, ab.size.z), 0.5)
+		var rw := radius - 4.5                                   # the wooden walls stand here: the straw stays inside them
+		var tile := clampf(rw / 4.5, 3.0, base * straw_scale)     # smaller tiles than before, so they follow the circle of the wall
+		var sc := tile / base
+		var n := clampi(ceili(rw * 2.0 / tile), 2, 11)
 		for i in n:
 			for j in n:
+				var cx := (float(i) - float(n - 1) * 0.5) * tile
+				var cz := (float(j) - float(n - 1) * 0.5) * tile
+				if Vector2(cx, cz).length() + tile * 0.7072 > rw - 0.2:
+					continue                                      # this tile would stick out through the wall
 				var s := _straw.instantiate() as Node3D
-				s.scale = Vector3.ONE * straw_scale
-				s.position = Vector3((float(i) - float(n - 1) * 0.5) * tile, 0.04, (float(j) - float(n - 1) * 0.5) * tile)
+				s.scale = Vector3.ONE * sc
+				s.position = Vector3(cx, 0.04, cz)
 				s.rotation.y = float(rng.randi_range(0, 3)) * PI * 0.5
 				root.add_child(s)
 				_far_cull(s, build_distance * 1.3)
@@ -266,7 +273,6 @@ func _build(key: Vector2i, site: PackedFloat32Array) -> void:
 		root.add_child(l)
 		lights.append(l)
 	solid.append([Vector2.ZERO, 2.2])
-
 	# ---- tents in a ring, doors toward the fire
 	var tent_count := 2 if kind == 0 else (3 if kind == 1 else 4)
 	var tent_ring := radius * 0.42
@@ -430,7 +436,38 @@ func _ground_y(root: Node3D, p: Vector2) -> float:
 	return 0.0
 
 
+var _pbody: StaticBody3D
+
+
+## Solid shapes for the camp's props (one body per camp), so you and the goblins can't walk through them.
+func _coll_box(pos: Vector3, size: Vector3, yaw := 0.0) -> void:
+	if _pbody == null:
+		return
+	var cs := CollisionShape3D.new()
+	var b := BoxShape3D.new()
+	b.size = size
+	cs.shape = b
+	cs.transform = Transform3D(Basis(Vector3.UP, yaw), pos + Vector3(0, size.y * 0.5, 0))
+	_pbody.add_child(cs)
+
+
+func _coll_cyl(pos: Vector3, r: float, h: float) -> void:
+	if _pbody == null:
+		return
+	var cs := CollisionShape3D.new()
+	var c := CylinderShape3D.new()
+	c.radius = r
+	c.height = h
+	cs.shape = c
+	cs.position = pos + Vector3(0, h * 0.5, 0)
+	_pbody.add_child(cs)
+
+
 func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind: int, yaw: float, solid: Array, tent_pos: Array) -> void:
+	_pbody = StaticBody3D.new()
+	_pbody.collision_layer = 1
+	root.add_child(_pbody)
+	_add_fire_hazard(root)
 	var wood := _pmat("wood", Color(0.36, 0.24, 0.14))
 	var dark_wood := _pmat("dark_wood", Color(0.22, 0.15, 0.09))
 	var iron := _pmat("iron", Color(0.18, 0.18, 0.2), 0.55)
@@ -450,20 +487,17 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 	for tp in tent_pos:
 		var q: Vector2 = (tp as Vector2) * 0.62
 		_add_mesh(root, patch_mesh, dirt, Vector3(q.x, 0.09, q.y), Vector3(0, rng.randf() * TAU, 0), Vector3(2.0 + rng.randf() * 0.6, 1.0, 1.6))
-	# --- the cooking pot on a tripod beside the fire
+	# --- the cooking pot, sitting on the ground beside the fire
 	var pp := Vector2(1.9, 1.2).rotated(yaw)
 	solid.append([pp, 1.0])
 	var pg := _ground_y(root, pp)
-	for i in 3:
-		var a := TAU * float(i) / 3.0
-		var foot := Vector3(pp.x + cos(a) * 0.55, pg, pp.y + sin(a) * 0.55)
-		var top := Vector3(pp.x + cos(a) * 0.08, pg + 1.5, pp.y + sin(a) * 0.08)
-		var mid := (foot + top) * 0.5
-		var leg := _add_mesh(root, _cyl(0.035, 0.045, foot.distance_to(top), 6), iron, mid)
-		leg.look_at_from_position(mid, top, Vector3.UP)
-		leg.rotate_object_local(Vector3.RIGHT, PI * 0.5)
-	_add_mesh(root, _sph(0.38, 12), iron, Vector3(pp.x, pg + 0.85, pp.y), Vector3.ZERO, Vector3(1.0, 0.8, 1.0))
-	_add_mesh(root, _cyl(0.33, 0.33, 0.03, 12), _pmat("stew", Color(0.35, 0.22, 0.1), 0.4), Vector3(pp.x, pg + 1.0, pp.y))
+	for i in 5:                                              # a ring of stones round its base
+		var sa := TAU * float(i) / 5.0
+		_add_mesh(root, _sph(0.13, 6), _pmat("pot_stone", Color(0.34, 0.33, 0.31), 0.9), Vector3(pp.x + cos(sa) * 0.36, pg + 0.07, pp.y + sin(sa) * 0.36), Vector3.ZERO, Vector3(1.0, 0.6, 1.0))
+	_coll_cyl(Vector3(pp.x, pg, pp.y), 0.45, 0.72)
+	_add_mesh(root, _sph(0.38, 12), iron, Vector3(pp.x, pg + 0.3, pp.y), Vector3.ZERO, Vector3(1.0, 0.8, 1.0))
+	_add_mesh(root, _cyl(0.36, 0.36, 0.06, 12), iron, Vector3(pp.x, pg + 0.5, pp.y))
+	_add_mesh(root, _cyl(0.31, 0.31, 0.03, 12), _pmat("stew", Color(0.35, 0.22, 0.1), 0.4), Vector3(pp.x, pg + 0.52, pp.y))
 	# --- barrels and crates: little clusters
 	var clusters := clampi(int(round((2.0 + float(kind)) * d)), 0, 8)
 	for c in clusters:
@@ -477,13 +511,16 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 			var o := Vector2(rng.randf_range(-0.7, 0.7), rng.randf_range(-0.7, 0.7))
 			var bp := Vector3(p.x + o.x, g, p.y + o.y)
 			if rng.randf() < 0.55:
+				_coll_cyl(bp, 0.38, 0.9)
 				_add_mesh(root, _cyl(0.38, 0.34, 0.9, 12), wood, bp + Vector3(0, 0.45, 0))      # barrel
 				for hy in [0.22, 0.68]:
 					_add_mesh(root, _cyl(0.405, 0.4, 0.05, 12), iron, bp + Vector3(0, hy, 0))
 				_add_mesh(root, _cyl(0.33, 0.33, 0.02, 12), dark_wood, bp + Vector3(0, 0.9, 0))
 			else:
 				var sz := rng.randf_range(0.55, 0.85)
-				var cr := _add_mesh(root, _box(sz, sz, sz), wood, bp + Vector3(0, sz * 0.5, 0), Vector3(0, rng.randf() * TAU, 0))
+				var cyaw := rng.randf() * TAU
+				_coll_box(bp, Vector3(sz, sz, sz), cyaw)
+				var cr := _add_mesh(root, _box(sz, sz, sz), wood, bp + Vector3(0, sz * 0.5, 0), Vector3(0, cyaw, 0))
 				for sl in 2:                                                                  # slats
 					_add_mesh(cr, _box(sz * 1.04, 0.06, 0.06), dark_wood, Vector3(0, (float(sl) - 0.5) * sz * 0.6, sz * 0.5))
 				if rng.randf() < 0.4:
@@ -504,6 +541,7 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 		rr.position = Vector3(p.x, g, p.y)
 		rr.rotation.y = rng.randf() * TAU
 		root.add_child(rr)
+		_coll_box(Vector3(p.x, g, p.y), Vector3(1.8, 1.6, 0.35), rr.rotation.y)
 		for sx in [-0.8, 0.8]:
 			_add_mesh(rr, _cyl(0.06, 0.07, 1.5, 6), dark_wood, Vector3(sx, 0.75, 0))
 		_add_mesh(rr, _cyl(0.05, 0.05, 1.7, 6), wood, Vector3(0, 1.25, 0), Vector3(0, 0, PI * 0.5))
@@ -525,6 +563,7 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 			rr.position = Vector3(p.x, g, p.y)
 			rr.rotation.y = rng.randf() * TAU
 			root.add_child(rr)
+			_coll_box(Vector3(p.x, g, p.y), Vector3(2.2, 2.1, 0.4), rr.rotation.y)
 			for sx in [-1.0, 1.0]:
 				_add_mesh(rr, _cyl(0.06, 0.08, 2.1, 6), dark_wood, Vector3(sx, 1.05, 0))
 			_add_mesh(rr, _cyl(0.05, 0.05, 2.2, 6), wood, Vector3(0, 2.0, 0), Vector3(0, 0, PI * 0.5))
@@ -557,6 +596,7 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 		var p := Vector2(cos(a), sin(a)) * (radius - 6.5)
 		var g := _ground_y(root, p)
 		var h := rng.randf_range(1.4, 2.0)
+		_coll_cyl(Vector3(p.x, g, p.y), 0.12, h)
 		_add_mesh(root, _cyl(0.03, 0.05, h, 5), dark_wood, Vector3(p.x, g + h * 0.5, p.y))
 		_add_mesh(root, _sph(0.15, 8), bone, Vector3(p.x, g + h + 0.1, p.y), Vector3(0, a, 0), Vector3(0.9, 1.0, 1.1))
 		_add_mesh(root, _box(0.16, 0.08, 0.12), bone, Vector3(p.x, g + h - 0.05, p.y) + Vector3(cos(a), 0, sin(a)) * -0.05)
@@ -566,6 +606,7 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 		var a := yaw + TAU * (float(t) + 0.5) / float(maxi(torches, 1))
 		var p := Vector2(cos(a), sin(a)) * (radius - 8.0)
 		var g := _ground_y(root, p)
+		_coll_cyl(Vector3(p.x, g, p.y), 0.12, 1.8)
 		_add_mesh(root, _cyl(0.04, 0.05, 1.8, 6), dark_wood, Vector3(p.x, g + 0.9, p.y))
 		_add_mesh(root, _cyl(0.07, 0.04, 0.2, 6), iron, Vector3(p.x, g + 1.85, p.y))
 		var fl := _add_mesh(root, _sph(0.11, 8), flame, Vector3(p.x, g + 2.0, p.y), Vector3.ZERO, Vector3(0.8, 1.5, 0.8))
@@ -574,6 +615,7 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 	if kind >= 1:
 		var p := Vector2(cos(yaw + 0.8), sin(yaw + 0.8)) * radius * 0.5
 		var g := _ground_y(root, p)
+		_coll_cyl(Vector3(p.x, g, p.y), 0.2, 4.2)
 		_add_mesh(root, _cyl(0.07, 0.09, 4.2, 6), dark_wood, Vector3(p.x, g + 2.1, p.y))
 		_add_mesh(root, _box(0.05, 1.3, 0.9), cloth, Vector3(p.x, g + 3.4, p.y + 0.5), Vector3(0, yaw, 0))
 		_add_mesh(root, _sph(0.14, 8), bone, Vector3(p.x, g + 4.3, p.y), Vector3.ZERO, Vector3(0.9, 1.0, 1.1))
@@ -582,9 +624,159 @@ func _build_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind:
 	var sp = _free_spot(rng, solid, radius * 0.3, radius * 0.6, 1.0)
 	if sp != null:
 		var g := _ground_y(root, sp)
+		_coll_cyl(Vector3(sp.x, g, sp.y), 0.36, 0.5)
 		_add_mesh(root, _cyl(0.32, 0.36, 0.5, 10), wood, Vector3(sp.x, g + 0.25, sp.y))
 		_add_mesh(root, _cyl(0.025, 0.03, 0.8, 5), dark_wood, Vector3(sp.x + 0.12, g + 0.85, sp.y), Vector3(0, 0, 0.7))
 		_add_mesh(root, _box(0.22, 0.14, 0.03), iron, Vector3(sp.x + 0.38, g + 1.08, sp.y), Vector3(0, 0, 0.7))
+
+	_build_extra_props(root, rng, radius, kind, yaw, solid)
+
+
+## More camp life: a feast table with benches, firewood stacks, hay bales, a prisoner cage, a loot pile, a forge and anvil, sharpened stakes and
+## scattered clutter. All of it solid.
+func _build_extra_props(root: Node3D, rng: RandomNumberGenerator, radius: float, kind: int, yaw: float, solid: Array) -> void:
+	var wood := _pmat("wood", Color(0.36, 0.24, 0.14))
+	var dark_wood := _pmat("dark_wood", Color(0.22, 0.15, 0.09))
+	var iron := _pmat("iron", Color(0.18, 0.18, 0.2), 0.55)
+	var stone := _pmat("camp_stone", Color(0.38, 0.37, 0.36), 0.95)
+	var hay := _pmat("hay", Color(0.72, 0.6, 0.28), 1.0)
+	var gold := _pmat("coin", Color(0.9, 0.7, 0.15), 0.35)
+	var cloth := _pmat("cloth", Color(0.45, 0.12, 0.1))
+	var hide := _pmat("hide", Color(0.5, 0.36, 0.22))
+	var bone := _pmat("bone", Color(0.86, 0.82, 0.7))
+	var glow := _pmat("forge_glow", Color(1.0, 0.45, 0.1), 0.5, 3.0)
+	var d := prop_density
+	# --- a feast table with a bench each side, plates and mugs
+	if kind >= 1 or rng.randf() < 0.6:
+		var p = _free_spot(rng, solid, radius * 0.3, radius * 0.55, 2.4)
+		if p != null:
+			solid.append([p, 2.2])
+			var g := _ground_y(root, p)
+			var ty := rng.randf() * TAU
+			var t := Node3D.new()
+			t.position = Vector3(p.x, g, p.y)
+			t.rotation.y = ty
+			root.add_child(t)
+			_add_mesh(t, _box(2.6, 0.1, 1.0), wood, Vector3(0, 0.82, 0))
+			for lx in [-1.15, 1.15]:
+				for lz in [-0.38, 0.38]:
+					_add_mesh(t, _box(0.1, 0.8, 0.1), dark_wood, Vector3(lx, 0.4, lz))
+			for sd in [-1.0, 1.0]:
+				_add_mesh(t, _box(2.4, 0.08, 0.34), wood, Vector3(0, 0.46, sd * 0.85))
+				for lx in [-1.0, 1.0]:
+					_add_mesh(t, _box(0.08, 0.44, 0.08), dark_wood, Vector3(lx, 0.22, sd * 0.85))
+			for i in 4:
+				_add_mesh(t, _cyl(0.17, 0.17, 0.02, 10), iron, Vector3(-0.9 + float(i) * 0.6, 0.88, rng.randf_range(-0.25, 0.25)))
+			for i in 3:
+				_add_mesh(t, _cyl(0.06, 0.05, 0.12, 8), hide, Vector3(rng.randf_range(-1.1, 1.1), 0.93, rng.randf_range(-0.3, 0.3)))
+			_coll_box(Vector3(p.x, g, p.y), Vector3(2.7, 0.95, 1.1), ty)
+			_coll_box(Vector3(p.x, g, p.y) + Vector3(0, 0, 0), Vector3(2.5, 0.5, 2.2), ty)
+	# --- firewood stacks: logs in a stack
+	for st in clampi(int(round((1.0 + float(kind)) * d)), 0, 5):
+		var p = _free_spot(rng, solid, radius * 0.4, radius * 0.66, 1.6)
+		if p == null:
+			continue
+		solid.append([p, 1.2])
+		var g := _ground_y(root, p)
+		var sy := rng.randf() * TAU
+		var node := Node3D.new()
+		node.position = Vector3(p.x, g, p.y)
+		node.rotation.y = sy
+		root.add_child(node)
+		for row in 3:
+			for i in 3 - row:
+				_add_mesh(node, _cyl(0.14, 0.14, 1.3, 8), wood, Vector3((float(i) - float(2 - row) * 0.5) * 0.3, 0.14 + float(row) * 0.26, 0), Vector3(PI * 0.5, 0, 0))
+		_coll_box(Vector3(p.x, g, p.y), Vector3(0.95, 0.75, 1.3), sy)
+	# --- hay bales
+	for hb in clampi(int(round((1.0 + float(kind)) * d)), 0, 5):
+		var p = _free_spot(rng, solid, radius * 0.45, radius * 0.7, 1.4)
+		if p == null:
+			continue
+		solid.append([p, 1.1])
+		var g := _ground_y(root, p)
+		var hy := rng.randf() * TAU
+		_add_mesh(root, _cyl(0.5, 0.5, 0.9, 12), hay, Vector3(p.x, g + 0.5, p.y), Vector3(PI * 0.5, hy, 0))
+		_coll_cyl(Vector3(p.x, g, p.y), 0.55, 1.0)
+		if rng.randf() < 0.5:
+			_add_mesh(root, _cyl(0.5, 0.5, 0.9, 12), hay, Vector3(p.x + 0.4, g + 1.2, p.y + 0.1), Vector3(PI * 0.5, hy + 0.5, 0))
+	# --- a prisoner cage (bars and a roof)
+	if kind >= 1 and rng.randf() < 0.85:
+		var p = _free_spot(rng, solid, radius * 0.4, radius * 0.62, 2.4)
+		if p != null:
+			solid.append([p, 1.8])
+			var g := _ground_y(root, p)
+			var cg := Node3D.new()
+			cg.position = Vector3(p.x, g, p.y)
+			cg.rotation.y = rng.randf() * TAU
+			root.add_child(cg)
+			for bx in 7:
+				var o := -1.0 + float(bx) * (2.0 / 6.0)
+				for sd in [-1.0, 1.0]:
+					_add_mesh(cg, _cyl(0.03, 0.03, 1.9, 5), iron, Vector3(o, 0.95, sd * 1.0))
+					_add_mesh(cg, _cyl(0.03, 0.03, 1.9, 5), iron, Vector3(sd * 1.0, 0.95, o))
+			for hy in [0.05, 1.0, 1.9]:
+				_add_mesh(cg, _box(2.1, 0.06, 0.06), iron, Vector3(0, hy, -1.0))
+				_add_mesh(cg, _box(2.1, 0.06, 0.06), iron, Vector3(0, hy, 1.0))
+				_add_mesh(cg, _box(0.06, 0.06, 2.1), iron, Vector3(-1.0, hy, 0))
+				_add_mesh(cg, _box(0.06, 0.06, 2.1), iron, Vector3(1.0, hy, 0))
+			_add_mesh(cg, _box(2.2, 0.12, 2.2), dark_wood, Vector3(0, 1.98, 0))
+			_add_mesh(cg, _box(1.0, 0.04, 0.5), bone, Vector3(0.4, 0.04, 0.3))
+			var cy: float = cg.rotation.y
+			for sd in [-1.0, 1.0]:                                 # the bars are solid, the middle is open
+				_coll_box(Vector3(p.x, g, p.y) + Vector3(sin(cy) * sd * 1.0, 0, cos(cy) * sd * 1.0), Vector3(2.1, 2.0, 0.12), cy)
+				_coll_box(Vector3(p.x, g, p.y) + Vector3(cos(cy) * sd * 1.0, 0, -sin(cy) * sd * 1.0), Vector3(0.12, 2.0, 2.1), cy)
+	# --- a loot pile: sacks and coins
+	var lp = _free_spot(rng, solid, radius * 0.3, radius * 0.55, 1.4)
+	if lp != null:
+		solid.append([lp, 1.0])
+		var g := _ground_y(root, lp)
+		for i in 4:
+			var o := Vector2(rng.randf_range(-0.5, 0.5), rng.randf_range(-0.5, 0.5))
+			_add_mesh(root, _sph(0.3, 8), hide, Vector3(lp.x + o.x, g + 0.25, lp.y + o.y), Vector3.ZERO, Vector3(1.0, 0.85, 0.9))
+		for i in 14:
+			var o := Vector2(rng.randf_range(-0.7, 0.7), rng.randf_range(-0.7, 0.7))
+			_add_mesh(root, _cyl(0.05, 0.05, 0.015, 8), gold, Vector3(lp.x + o.x, g + 0.03 + rng.randf() * 0.08, lp.y + o.y), Vector3(rng.randf_range(-0.3, 0.3), 0, rng.randf_range(-0.3, 0.3)))
+		_coll_cyl(Vector3(lp.x, g, lp.y), 0.8, 0.6)
+	# --- a forge: stone hearth with embers and an anvil
+	if kind >= 1 or rng.randf() < 0.5:
+		var p = _free_spot(rng, solid, radius * 0.4, radius * 0.65, 2.2)
+		if p != null:
+			solid.append([p, 1.8])
+			var g := _ground_y(root, p)
+			_add_mesh(root, _box(1.2, 0.8, 1.0), stone, Vector3(p.x, g + 0.4, p.y))
+			_add_mesh(root, _box(1.0, 0.12, 0.8), glow, Vector3(p.x, g + 0.82, p.y))
+			_add_mesh(root, _box(0.5, 1.6, 0.5), stone, Vector3(p.x, g + 1.4, p.y - 0.35))
+			_coll_box(Vector3(p.x, g, p.y), Vector3(1.3, 2.2, 1.2))
+			var ap := Vector2(p.x + 1.5, p.y + 0.3)
+			var ag := _ground_y(root, ap)
+			_add_mesh(root, _cyl(0.2, 0.24, 0.5, 8), dark_wood, Vector3(ap.x, ag + 0.25, ap.y))
+			_add_mesh(root, _box(0.7, 0.18, 0.28), iron, Vector3(ap.x, ag + 0.6, ap.y))
+			_add_mesh(root, _box(0.3, 0.12, 0.2), iron, Vector3(ap.x - 0.5, ag + 0.62, ap.y))
+			_coll_cyl(Vector3(ap.x, ag, ap.y), 0.4, 0.8)
+	# --- sharpened stakes: a few leaning crossed pairs near the edge
+	for sk in clampi(int(round((3.0 + float(kind) * 3.0) * d)), 0, 14):
+		var a := yaw + TAU * (float(sk) + rng.randf() * 0.5) / float(maxi(int(round((3.0 + float(kind) * 3.0) * d)), 1))
+		var p := Vector2(cos(a), sin(a)) * (radius - 5.2)
+		var g := _ground_y(root, p)
+		for sd in [-1.0, 1.0]:
+			_add_mesh(root, _cyl(0.0, 0.07, 1.8, 5), wood, Vector3(p.x, g + 0.85, p.y) + Vector3(-sin(a), 0, cos(a)) * sd * 0.12, Vector3(0, a, sd * 0.45))
+		_coll_cyl(Vector3(p.x, g, p.y), 0.5, 1.5)
+	# --- clutter: broken pots, scattered stones, a bucket, dropped bones
+	for c in clampi(int(round(10.0 * d)), 0, 30):
+		var p = _free_spot(rng, solid, radius * 0.2, radius * 0.72, 0.5)
+		if p == null:
+			continue
+		var g := _ground_y(root, p)
+		match rng.randi() % 4:
+			0:
+				_add_mesh(root, _cyl(0.16, 0.12, 0.22, 8), hide, Vector3(p.x, g + 0.11, p.y), Vector3(rng.randf_range(-0.4, 0.4), 0, rng.randf_range(-0.4, 0.4)))
+			1:
+				_add_mesh(root, _sph(rng.randf_range(0.1, 0.25), 6), stone, Vector3(p.x, g + 0.08, p.y), Vector3.ZERO, Vector3(1.2, 0.7, 1.0))
+			2:
+				_add_mesh(root, _cyl(0.17, 0.13, 0.28, 8), wood, Vector3(p.x, g + 0.14, p.y))
+				_add_mesh(root, _cyl(0.175, 0.175, 0.02, 8), iron, Vector3(p.x, g + 0.27, p.y))
+			3:
+				_add_mesh(root, _cyl(0.025, 0.025, rng.randf_range(0.3, 0.6), 5), bone, Vector3(p.x, g + 0.04, p.y), Vector3(PI * 0.5, rng.randf() * TAU, 0))
 
 
 func _goblin_count(kind: int, rng: RandomNumberGenerator) -> int:
@@ -697,6 +889,36 @@ func _build_walls(root: Node3D, rng: RandomNumberGenerator, rw: float, kind: int
 
 
 # ---------------------------------------------------------------- campfire
+## The campfire burns whoever stands in or against it (player and enemies), and its stones/logs are solid.
+@export var campfire_damage := 6.0
+func _add_fire_hazard(root: Node3D) -> void:
+	_coll_cyl(Vector3(0, _ground_y(root, Vector2.ZERO), 0), 0.65, 0.5)
+	var area := Area3D.new()
+	area.collision_layer = 0
+	area.collision_mask = 0xFFFFF
+	area.monitoring = true
+	var cs := CollisionShape3D.new()
+	var c := CylinderShape3D.new()
+	c.radius = 1.05
+	c.height = 1.6
+	cs.shape = c
+	cs.position = Vector3(0, 0.8, 0)
+	area.add_child(cs)
+	var t := Timer.new()
+	t.wait_time = 0.4
+	t.autostart = true
+	area.add_child(t)
+	t.timeout.connect(func() -> void:
+		if not is_instance_valid(area) or not area.is_inside_tree():
+			return
+		for b in area.get_overlapping_bodies():
+			if b.get("is_dead") == true:
+				continue
+			if b.has_method("take_damage"):
+				b.call("take_damage", campfire_damage * 0.4, area.global_position, null))
+	root.add_child(area)
+
+
 func _make_campfire() -> Node3D:
 	var fire := Node3D.new()
 	if _fire != null:

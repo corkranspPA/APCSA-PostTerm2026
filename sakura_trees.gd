@@ -357,6 +357,8 @@ func _get_cell(key: Vector2i) -> Dictionary:
 				continue                                           # oak country: the sakura trees stay in their own region
 			if _water_y > -1e8 and terrain.has_method("is_wet_at") and terrain.call("is_wet_at", x, z, 2.0):
 				continue                                           # not in or beside a river or pond
+			if terrain.has_method("stone_at") and float(terrain.call("stone_at", x, z)) > 0.3:
+				continue                                           # no trees on stone
 			# Thinner and thinner towards the top of a mountain (a tree line) instead of a hard cut-off.
 			if keep_r > dens * (1.0 - smoothstep(tree_line_start, max_tree_height, h)):
 				continue

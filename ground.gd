@@ -80,13 +80,15 @@ extends Node3D
 @export var water_enabled := true                      # oceans, lakes, ponds and rivers (the water surface itself is drawn by water.gd)
 @export var water_level := -3.0                        # height of every water surface (metres). Low ground below this fills with water
 @export var ocean_centres: Array[Vector3] = [Vector3(2600.0, 900.0, 1900.0), Vector3(-2400.0, -2800.0, 1600.0)]   # each ocean: x, z, radius (metres). Swimming across one takes many minutes
+@export var oceans_enabled := false                     # the giant seas (ocean_centres). Off: no huge patches of water, just lakes, ponds and rivers
+@export var dry_plains := false                         # the straw-coloured dry-grass regions. Off: the straw/hay ground only appears inside goblin camps
 @export var ocean_depth := 70.0
 @export var lakes_enabled := true
 @export_range(0.0, 1.0) var lake_chance := 0.55        # chance that each lake slot holds a lake
 @export var lake_spacing := 700.0
 @export var lake_min_radius := 70.0
 @export var lake_max_radius := 130.0
-@export var lake_depth := 16.0
+@export var lake_depth := 7.0
 @export var ponds_enabled := true
 @export var spawn_pond := false                         # a test pond right next to where you start, with an enemy floating in it (turn off when you are done looking at the swimming)
 @export var spawn_pond_offset := Vector2(0.0, -24.0)   # where its middle is, in metres from the world origin (x, z)
@@ -96,7 +98,7 @@ extends Node3D
 @export var pond_spacing := 150.0
 @export var pond_min_radius := 9.0
 @export var pond_max_radius := 16.0
-@export var pond_depth := 5.0
+@export var pond_depth := 2.2
 @export var rivers_enabled := false                    # the old straight-through rivers; the water cycle below replaces them
 @export var river_wavelength := 2400.0                 # bigger = rivers further apart
 @export var river_width := 0.03                        # roughly 12 m each side at the default (in noise units)
@@ -513,6 +515,8 @@ func _carve_water(x: float, z: float, h: float) -> float:
 		return h
 	var out := h
 	for oc in ocean_centres:
+		if not oceans_enabled:
+			break
 		var dx := x - oc.x
 		var dz := z - oc.y
 		var d2 := dx * dx + dz * dz
@@ -534,7 +538,7 @@ func _carve_water(x: float, z: float, h: float) -> float:
 			if dx * dx + dz * dz < rr * rr * 2.9:
 				var reff := rr * (1.0 + 0.3 * _n_mask.get_noise_2d(x, z))
 				var gate := 1.0 - smoothstep(water_max_land_height, water_max_land_height + 25.0, h)
-				out = _basin(out, sqrt(dx * dx + dz * dz), reff, lake_depth, clampf(reff * 0.25, 10.0, 60.0), 0.5, gate)
+				out = _basin(out, sqrt(dx * dx + dz * dz), reff, lake_depth, clampf(maxf(reff * 0.1, (h - water_level) * 3.5), 5.0, 60.0), 0.5, gate)
 	if ponds_enabled:
 		var px := floori(x / pond_spacing)
 		var pz := floori(z / pond_spacing)
@@ -550,7 +554,7 @@ func _carve_water(x: float, z: float, h: float) -> float:
 			if dx * dx + dz * dz < rr * rr * 2.9:
 				var reff := rr * (1.0 + 0.3 * _n_patch.get_noise_2d(x, z))
 				var gate := 1.0 - smoothstep(water_max_land_height, water_max_land_height + 15.0, h)
-				out = _basin(out, sqrt(dx * dx + dz * dz), reff, pond_depth, clampf(reff * 0.25, 5.0, 14.0), 0.6, gate)
+				out = _basin(out, sqrt(dx * dx + dz * dz), reff, pond_depth, clampf(maxf(reff * 0.08, (h - water_level) * 3.5), 1.5, 30.0), 0.6, gate)
 	if rivers_enabled:
 		var wx := x + 140.0 * _n_warp.get_noise_2d(x, z)
 		var wz := z + 140.0 * _n_warp.get_noise_2d(x + 777.0, z - 333.0)
@@ -565,7 +569,7 @@ func _carve_water(x: float, z: float, h: float) -> float:
 		var pdz := z - spawn_pond_offset.y
 		var pd := sqrt(pdx * pdx + pdz * pdz)
 		if pd < spawn_pond_radius + 14.0:
-			out = _basin(out, pd, spawn_pond_radius, pond_depth, 7.0, 0.6, 1.0)
+			out = _basin(out, pd, spawn_pond_radius, pond_depth, 3.0, 0.6, 1.0)
 	if only_real_water:
 		# low ground that no lake, river, pond or sea has claimed stays dry land instead of becoming a puddle of water
 		var carved := h - out
@@ -602,6 +606,23 @@ func is_water_at(x: float, z: float) -> bool:
 
 
 ## True in or right beside water (a river, a pond, the shore of a lake): trees and the like should not go here.
+## How stony the ground is here (0..1): the stony regions, steep rock and the high rocky ground. Trees stay off it and rocks are scattered on it.
+func stone_at(x: float, z: float) -> float:
+	var z2 := _n_zone2.get_noise_2d(x, z) * 0.5 + 0.5
+	var zone_stone := smoothstep(0.6, 0.72, z2)
+	var a := 0.0
+	if zone_stone > 0.0:
+		a = zone_stone * (0.5 + 0.4 * smoothstep(-0.25, 0.3, _n_mat2.get_noise_2d(x, z)))
+	var h := height_at(x, z)
+	var gx := (height_at(x + 2.0, z) - height_at(x - 2.0, z)) / 4.0
+	var gz := (height_at(x, z + 2.0) - height_at(x, z - 2.0)) / 4.0
+	var ny := 1.0 / sqrt(1.0 + gx * gx + gz * gz)
+	var rock := maxf(1.0 - smoothstep(rock_slope - 0.1, rock_slope + 0.1, ny), smoothstep(rock_height, rock_height + 8.0, h))
+	if materials_enabled:
+		a = maxf(a, clampf(_volcano_info(x, z).x * 1.2, 0.0, 1.0))      # ash and black rock round a volcano
+	return maxf(a, rock)
+
+
 func is_wet_at(x: float, z: float, margin: float = 1.5) -> bool:
 	if is_camp_at(x, z, 3.0 + margin):
 		return true                                     # (no trees in a goblin camp either)
@@ -1016,6 +1037,8 @@ func _water_node_present() -> bool:
 
 func _ocean_near(x: float, z: float) -> bool:
 	for oc in ocean_centres:
+		if not oceans_enabled:
+			break
 		var dx := x - oc.x
 		var dz := z - oc.y
 		var r := oc.z * 1.45
@@ -1034,7 +1057,7 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float, w: PackedFloat32Ar
 		var m2 := _n_mat2.get_noise_2d(wx, wz)
 		var z1 := _n_zone1.get_noise_2d(wx, wz) * 0.5 + 0.5
 		var z2 := _n_zone2.get_noise_2d(wx, wz) * 0.5 + 0.5
-		var zone_dry := smoothstep(0.56, 0.68, z1)                                  # dry plains
+		var zone_dry := smoothstep(0.56, 0.68, z1) if dry_plains else 0.0                                  # dry plains
 		var zone_dirt := smoothstep(0.56, 0.68, 1.0 - z1)                           # bare earth country
 		var zone_stone := smoothstep(0.6, 0.72, z2)                                 # stony country
 		var zone_clay := smoothstep(0.66, 0.76, 1.0 - z2) * (1.0 - zone_dirt)       # rare clay flats
@@ -1055,20 +1078,20 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float, w: PackedFloat32Ar
 	var ocean := false
 	if _water_drawn and sand_amount > 0.0:
 		ocean = _ocean_near(wx, wz)
-		var sand_w := (1.0 - smoothstep(water_level + 0.3, water_level + 1.9, h)) * sand_amount
+		var sand_w := (1.0 - smoothstep(water_level + 0.1, water_level + 0.8, h)) * sand_amount
 		col = col.lerp(sand_color.darkened(0.25 * smoothstep(water_level + 0.2, water_level - 1.0, h)), sand_w)
 		_wmix(w, 11 if ocean else 10, sand_w)
-		var under := 1.0 - smoothstep(water_level - 2.2, water_level - 0.2, h)        # below the surface: the bottom of the lake or sea
+		var under := 1.0 - smoothstep(water_level - 1.1, water_level - 0.2, h)        # below the surface: the bottom of the lake or sea
 		if h < water_level - 0.15:
 			_wmix(w, 8 if ocean else 7, under)
 	if cycle_enabled and rivers != null and _water_drawn:
 		var rsurf: float = rivers.surface_at(wx, wz, 2.5)
 		if not is_nan(rsurf):
-			var wet := (1.0 - smoothstep(rsurf + 0.2, rsurf + 1.2, h)) * 0.85
+			var wet := (1.0 - smoothstep(rsurf + 0.05, rsurf + 0.55, h)) * 0.85
 			col = col.lerp(sand_color.darkened(0.3), wet)
 			_wmix(w, 9, wet)
-			if h < rsurf - 0.15:
-				_wmix(w, 6, 1.0 - smoothstep(rsurf - 1.6, rsurf - 0.1, h))          # the river bed (only under real water)
+			if h < rsurf - 0.15 and h > rsurf - 4.0:                    # no bed where the water would hang over thin air
+				_wmix(w, 6, 1.0 - smoothstep(rsurf - 0.9, rsurf - 0.1, h))          # the river bed (only under real water)
 			wet_w = 1.0 - smoothstep(rsurf + 1.0, rsurf + 10.0, h)
 	var rock_w := 1.0 - smoothstep(rock_slope - 0.1, rock_slope + 0.1, ny)           # steep = rock
 	rock_w = maxf(rock_w, smoothstep(rock_height, rock_height + 8.0, h))             # high = rock
