@@ -177,18 +177,43 @@ func _make_assets() -> void:
 	_lava_shader = Shader.new()
 	_lava_shader.code = """
 shader_type spatial;
-render_mode unshaded, cull_disabled, shadows_disabled;
+render_mode cull_disabled, shadows_disabled;
 uniform float tm = 0.0;
+uniform float sc = 6.0;
+vec2 h22(vec2 p) { p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3))); return fract(sin(p) * 43758.5453); }
 float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float vn(vec2 p) { vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
 	return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+// distance to the nearest cell wall: small = on a crack between crust plates
+float cracks(vec2 p, float t) {
+	vec2 i = floor(p); vec2 f = fract(p);
+	float d1 = 8.0; float d2 = 8.0;
+	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+		vec2 g = vec2(float(x), float(y));
+		vec2 o = h22(i + g);
+		o = 0.5 + 0.45 * sin(t + 6.2831 * o);
+		float d = length(g + o - f);
+		if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) { d2 = d; }
+	}
+	return d2 - d1;
+}
 void fragment() {
-	vec2 p = UV * 14.0;
-	float n = vn(p + vec2(tm * 0.06, 0.0)) * 0.55 + vn(p * 2.3 - vec2(0.0, tm * 0.09)) * 0.3 + vn(p * 5.1 + tm * 0.1) * 0.15;
-	float crust = smoothstep(0.52, 0.72, vn(p * 1.4 + 9.0 + tm * 0.02));
-	vec3 hot = mix(vec3(1.0, 0.25, 0.02), vec3(1.0, 0.85, 0.3), n);
-	vec3 cool = vec3(0.12, 0.05, 0.03);
-	ALBEDO = mix(hot * 1.4, cool, crust * 0.8);
+	vec2 p = UV * sc;
+	vec2 flow = vec2(tm * 0.05, tm * 0.03);
+	float warp = vn(p * 0.8 + flow) * 1.6;
+	float c = cracks(p + warp + flow * 2.0, tm * 0.15);
+	float c2 = cracks(p * 2.1 - warp, tm * 0.22) ;
+	float vein = 1.0 - smoothstep(0.0, 0.13, c);                // glowing seams
+	float vein2 = (1.0 - smoothstep(0.0, 0.08, c2)) * 0.45;
+	float pool = vn(p * 0.45 - flow * 3.0);
+	float heat = clamp(vein + vein2, 0.0, 1.0);
+	vec3 crust = vec3(0.07, 0.04, 0.035) * (0.7 + 0.6 * vn(p * 6.0));
+	vec3 glow = mix(vec3(0.9, 0.12, 0.01), vec3(1.0, 0.72, 0.18), heat * heat);
+	glow = mix(glow, vec3(1.0, 0.9, 0.5), smoothstep(0.9, 1.0, heat) * 0.6);
+	float molten = clamp(vein + vein2 + pool * pool * 0.18, 0.0, 1.0);
+	ALBEDO = mix(crust, glow, molten);
+	EMISSION = glow * molten * 1.7 + vec3(0.8, 0.12, 0.01) * 0.12 * (0.5 + pool);
+	ROUGHNESS = mix(0.95, 0.35, molten);
 }
 """
 
@@ -393,6 +418,16 @@ func _update_fires(delta: float, pp: Vector3) -> void:
 			lt.light_energy = (1.6 + 0.5 * sin(float(Time.get_ticks_msec()) * 0.013 + float(f["ph"]))) * float(f["size"]) if near_ok else 0.0
 
 
+## Water poured here puts out the fires near pos. Returns how many.
+func extinguish_at(pos: Vector3, r: float) -> int:
+	var n := 0
+	for f in _fires:
+		if (f["pos"] as Vector3).distance_to(pos) < r:
+			f["age"] = float(f["life"]) + 1.0
+			n += 1
+	return n
+
+
 func ignite_spread(pos: Vector3, power: float, gen: int) -> bool:
 	if _fires.size() >= max_fires:
 		return false
@@ -576,6 +611,7 @@ func _make_volcano(s: Array) -> Dictionary:
 	disc.mesh = cm
 	var lm := ShaderMaterial.new()
 	lm.shader = _lava_shader
+	lm.set_shader_parameter("sc", maxf(cr * 0.5, 6.0))
 	disc.material_override = lm
 	disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	node.add_child(disc)

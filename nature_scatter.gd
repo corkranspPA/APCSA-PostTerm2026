@@ -604,6 +604,41 @@ func burn_start(id: Vector3i) -> void:
 	tw.tween_property(bm, "albedo_color", Color(0.18, 0.15, 0.13), 9.0)
 
 
+## The player chops an oak down: it topples and lies there as a plain trunk, and is a stump when the square is rebuilt.
+func chop_tree(id: Vector3i, push: Vector3 = Vector3.ZERO) -> bool:
+	var it := _find_tree(id)
+	if it.is_empty() or int(it["state"]) != 0:
+		return false
+	it["state"] = 2
+	_burned[id] = true
+	var mm := it["mm"] as MultiMesh
+	if mm != null:
+		mm.set_instance_transform(int(it["idx"]), Transform3D(Basis.from_scale(Vector3.ZERO), it["pos"]))
+	var cs = it["cs"]
+	if cs != null and is_instance_valid(cs):
+		(cs as CollisionShape3D).set_deferred("disabled", true)
+	var root := it["root"] as Node3D
+	if not is_instance_valid(root):
+		return true
+	var node := MeshInstance3D.new()
+	node.mesh = _trunk_variants[int(it["v"])]
+	node.set_surface_override_material(0, _bark)
+	node.top_level = true
+	root.add_child(node)
+	var p: Vector3 = it["pos"]
+	var start: Transform3D = it["tf"]
+	node.global_transform = start
+	var dir := Vector3(push.x, 0.0, push.z)
+	if dir.length() < 0.01:
+		var a := float(it["yaw"]) * 3.1
+		dir = Vector3(cos(a), 0.0, sin(a))
+	var axis := Vector3.UP.cross(dir.normalized())
+	var tw := node.create_tween()
+	tw.tween_method(func(f: float) -> void:
+		node.global_transform = Transform3D(Basis(axis, f * deg_to_rad(86.0)) * start.basis, p), 0.0, 1.0, 1.6).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	return true
+
+
 ## The oak has burned: the leaves are gone, the black trunk topples and lies there; it will be a stump if the square is rebuilt.
 func burn_finish(id: Vector3i) -> void:
 	var it := _find_tree(id)

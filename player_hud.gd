@@ -11,6 +11,8 @@ extends CanvasLayer
 @export var bar_width := 300.0
 @export var hud_scale := 1.7                           # makes the bottom-left HUD bigger (1 = the old size)
 
+const SANDBOX := preload("sandbox.gd")
+@export var sandbox_enabled := true                    # digging, building, inventory and caves (sandbox.gd)
 var _stats: Node
 var _mana_bar: ProgressBar
 var _xp_bar: ProgressBar
@@ -54,6 +56,10 @@ func _ready() -> void:
 	_stats.stats_changed.connect(_update)
 	_stats.leveled_up.connect(func(l): _note.text = "Level %d! Press U to spend points" % l)
 	_update()
+	if sandbox_enabled:
+		var sb := Node.new()
+		sb.set_script(SANDBOX)
+		add_child(sb)
 	if apply_stats_on_start:
 		await get_tree().process_frame
 		_stats.call("apply_to", null)

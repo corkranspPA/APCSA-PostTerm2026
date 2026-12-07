@@ -210,8 +210,8 @@ const LOADING_SRC := """extends CanvasLayer
 @export var background_image: Texture2D                 # full-screen picture behind the bar (optional)
 @export var logo: Texture2D                             # shown above the title (optional)
 @export var font: Font
-@export var title_size := 30
-@export var bar_size := Vector2(460, 10)
+@export var title_size := 44
+@export var bar_size := Vector2(640, 16)
 @export var bar_background := Color(1, 1, 1, 0.12)
 @export var tip_color := Color(1, 1, 1, 0.55)
 @export var custom_scene: PackedScene                   # replace the whole look with your own scene: give it a ProgressBar named "Bar" and a Label named "Title" (both optional)
@@ -267,28 +267,29 @@ func _ready() -> void:
 		_root.add_child(bg)
 	var box := VBoxContainer.new()
 	box.set_anchors_preset(Control.PRESET_CENTER)
-	box.custom_minimum_size = Vector2(bar_size.x, 0)
-	box.position = Vector2(-bar_size.x * 0.5, -60)
+	var us := clampf(get_viewport().get_visible_rect().size.y / 720.0, 1.0, 3.0)      # bigger on big / high-resolution screens
+	box.custom_minimum_size = Vector2(bar_size.x * us, 0)
+	box.position = Vector2(-bar_size.x * us * 0.5, -90.0 * us)
 	box.add_theme_constant_override("separation", 14)
 	_root.add_child(box)
 	if logo != null:
 		var lr := TextureRect.new()
 		lr.texture = logo
-		lr.custom_minimum_size = Vector2(0, 160)
+		lr.custom_minimum_size = Vector2(0, 220.0 * us)
 		lr.expand_mode = TextureRect.EXPAND_FIT_HEIGHT_PROPORTIONAL
 		lr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		box.add_child(lr)
 	_label = Label.new()
 	_label.text = title
 	_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_label.add_theme_font_size_override("font_size", title_size)
+	_label.add_theme_font_size_override("font_size", int(title_size * us))
 	_label.add_theme_color_override("font_color", accent)
 	if font != null:
 		_label.add_theme_font_override("font", font)
 	box.add_child(_label)
 	_bar = ProgressBar.new()
 	_bar.show_percentage = false
-	_bar.custom_minimum_size = bar_size
+	_bar.custom_minimum_size = bar_size * us
 	var fill := StyleBoxFlat.new()
 	fill.bg_color = accent
 	var back := StyleBoxFlat.new()
@@ -301,6 +302,7 @@ func _ready() -> void:
 		var tip := Label.new()
 		tip.text = tips[randi() % tips.size()]
 		tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		tip.add_theme_font_size_override("font_size", int(22.0 * us))
 		tip.add_theme_color_override("font_color", tip_color)
 		if font != null:
 			tip.add_theme_font_override("font", font)

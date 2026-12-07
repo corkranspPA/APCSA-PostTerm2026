@@ -245,6 +245,7 @@ xp_color = null
 apply_stats_on_start = null
 margin = null
 bar_width = null
+hud_scale = null
 autosave_seconds = null
 pause_menu_enabled = null
 title_scene = null

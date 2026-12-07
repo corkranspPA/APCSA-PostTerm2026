@@ -72,6 +72,95 @@ extends Node3D
 @export var range_clear_radius := 450.0                # no range closer to the start than this
 
 # -------------------------
+# SANDBOX: digging and building up the ground (sandbox.gd calls these)
+# -------------------------
+var _edits := {}                                       # Vector2i (1 m cell) -> metres built up (+) or dug out (-). Only ever replaced as a whole, so threads can read it.
+var _dirty: Array = []                                 # [Rect2, frames left]: areas to rebuild again (a chunk being made on a thread would come back stale)
+
+
+func _edit_at(x: float, z: float) -> float:
+	var ed := _edits
+	var fx := floorf(x)
+	var fz := floorf(z)
+	var tx := x - fx
+	var tz := z - fz
+	var ix := int(fx)
+	var iz := int(fz)
+	var a := float(ed.get(Vector2i(ix, iz), 0.0))
+	var b := float(ed.get(Vector2i(ix + 1, iz), 0.0))
+	var c := float(ed.get(Vector2i(ix, iz + 1), 0.0))
+	var d := float(ed.get(Vector2i(ix + 1, iz + 1), 0.0))
+	return lerpf(lerpf(a, b, tx), lerpf(c, d, tx), tz)
+
+
+## Digs (amount > 0) or builds up (amount < 0) the ground in a round, soft-edged patch. Returns how much earth moved (cubic-metre-ish).
+func edit_terrain(p: Vector3, radius: float, amount: float) -> float:
+	var e := _edits.duplicate()
+	var moved := 0.0
+	var r := ceili(radius)
+	var bx := int(floorf(p.x))
+	var bz := int(floorf(p.z))
+	for dx in range(-r, r + 2):
+		for dz in range(-r, r + 2):
+			var cx := bx + dx
+			var cz := bz + dz
+			var dist := Vector2(float(cx) - p.x, float(cz) - p.z).length()
+			if dist >= radius:
+				continue
+			var f := 1.0 - smoothstep(0.0, radius, dist)
+			var k := Vector2i(cx, cz)
+			var old := float(e.get(k, 0.0))
+			var nv := clampf(old - amount * f, -40.0, 40.0)
+			moved += absf(nv - old)
+			if absf(nv) < 0.01:
+				e.erase(k)
+			else:
+				e[k] = nv
+	_edits = e
+	refresh_rect(Rect2(p.x - radius - 4.0, p.z - radius - 4.0, radius * 2.0 + 8.0, radius * 2.0 + 8.0))
+	return moved
+
+
+func refresh_rect(r: Rect2) -> void:
+	_rebuild_rect(r)
+	_dirty.append([r, 90])
+
+
+func get_edits() -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	for k in _edits:
+		out.append(float((k as Vector2i).x))
+		out.append(float((k as Vector2i).y))
+		out.append(float(_edits[k]))
+	return out
+
+
+func set_edits(flat: PackedFloat32Array) -> void:
+	var e := {}
+	var i := 0
+	while i + 2 < flat.size():
+		e[Vector2i(int(flat[i]), int(flat[i + 1]))] = flat[i + 2]
+		i += 3
+	_edits = e
+	for key in _chunks.keys():
+		if not _jobs.has(key):
+			((_chunks[key] as Dictionary)["node"] as Node).queue_free()
+			_chunks.erase(key)
+
+
+func _tick_dirty() -> void:
+	var i := _dirty.size() - 1
+	while i >= 0:
+		var d: Array = _dirty[i]
+		d[1] = int(d[1]) - 1
+		if int(d[1]) % 6 == 0:
+			_rebuild_rect(d[0])
+		if int(d[1]) <= 0:
+			_dirty.remove_at(i)
+		i -= 1
+
+
+# -------------------------
 # FLOATING OBJECTS - the ground rises up to meet them
 # -------------------------
 @export_group("Water")
@@ -104,7 +193,7 @@ extends Node3D
 @export var river_width := 0.03                        # roughly 12 m each side at the default (in noise units)
 @export var river_depth := 7.0
 @export_range(0.0, 1.0) var river_coverage := 0.55     # how much of the world can have rivers (lower = fewer, longer gaps)
-@export var water_max_land_height := 14.0              # lakes, ponds and rivers fade out on ground higher than this (so none on mountains)
+@export var water_max_land_height := 2.0               # lakes, ponds and rivers fade out on ground higher than this (so none on mountains)
 @export_group("Ground materials")
 @export var materials_enabled := true                  # patches of bare dirt, gravel, dry sand, clay, mossy rock and volcanic ash
 @export var ground_zone_size := 1000.0                 # size of the ground regions (metres): meadows, dry plains, bare earth, stony ground. Textures only appear in their own region
@@ -249,6 +338,7 @@ var _n_patch: FastNoiseLite
 var _n_biome: FastNoiseLite
 var _n_zone1: FastNoiseLite
 var _n_zone2: FastNoiseLite
+var _n_temp: FastNoiseLite
 var _n_water: FastNoiseLite
 var _n_warp: FastNoiseLite
 var _n_zone: FastNoiseLite
@@ -309,6 +399,7 @@ func _ready() -> void:
 	seed_value = _seed                                      # the other scripts (trees, camps, hazards) read it from here
 	print("terrain_chunks: seed = ", _seed)
 	_setup_noise()
+	_n_temp = _make_noise(31, 1400.0, 2)
 	if cycle_enabled and water_enabled:
 		rivers = RiverNet.new()
 		rivers.setup(self, _seed)
@@ -369,6 +460,8 @@ func _process(delta: float) -> void:
 			for ox in [-250.0, 0.0, 250.0]:
 				for oz in [-250.0, 0.0, 250.0]:
 					rivers.prewarm(fp.x + ox, fp.z + oz)
+	if not _dirty.is_empty():
+		_tick_dirty()
 	_collect_jobs(installs_per_frame)
 	_dispatch_jobs()
 	_build_meshes(meshes_per_frame)
@@ -504,7 +597,12 @@ func _basin(h: float, d: float, reff: float, depth: float, bank: float, shelf: f
 	mask *= gate
 	if mask <= 0.0:
 		return h
-	return minf(h, lerpf(h, target, mask))
+	return _smin(h, lerpf(h, target, mask), 1.2)               # a soft minimum, so the rim of a hollow is rounded rather than creased
+
+
+static func _smin(a: float, b: float, k: float) -> float:
+	var t := clampf(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+	return lerpf(b, a, t) - k * t * (1.0 - t)
 
 
 func _carve_water(x: float, z: float, h: float) -> float:
@@ -537,7 +635,7 @@ func _carve_water(x: float, z: float, h: float) -> float:
 			var dz := z - lz
 			if dx * dx + dz * dz < rr * rr * 2.9:
 				var reff := rr * (1.0 + 0.3 * _n_mask.get_noise_2d(x, z))
-				var gate := 1.0 - smoothstep(water_max_land_height, water_max_land_height + 25.0, h)
+				var gate := (1.0 - smoothstep(water_max_land_height, water_max_land_height + 6.0, h)) * (1.0 - smoothstep(water_level + 1.0, water_level + 4.0, _base_height(lx, lz)))   # only on low ground, never in a pit
 				out = _basin(out, sqrt(dx * dx + dz * dz), reff, lake_depth, clampf(maxf(reff * 0.1, (h - water_level) * 3.5), 5.0, 60.0), 0.5, gate)
 	if ponds_enabled:
 		var px := floori(x / pond_spacing)
@@ -553,7 +651,7 @@ func _carve_water(x: float, z: float, h: float) -> float:
 			var dz := z - qz
 			if dx * dx + dz * dz < rr * rr * 2.9:
 				var reff := rr * (1.0 + 0.3 * _n_patch.get_noise_2d(x, z))
-				var gate := 1.0 - smoothstep(water_max_land_height, water_max_land_height + 15.0, h)
+				var gate := (1.0 - smoothstep(water_max_land_height, water_max_land_height + 6.0, h)) * (1.0 - smoothstep(water_level + 1.0, water_level + 4.0, _base_height(qx, qz)))
 				out = _basin(out, sqrt(dx * dx + dz * dz), reff, pond_depth, clampf(maxf(reff * 0.08, (h - water_level) * 3.5), 1.5, 30.0), 0.6, gate)
 	if rivers_enabled:
 		var wx := x + 140.0 * _n_warp.get_noise_2d(x, z)
@@ -561,7 +659,7 @@ func _carve_water(x: float, z: float, h: float) -> float:
 		var rn := absf(_n_water.get_noise_2d(wx, wz))
 		if rn < river_width * 2.5:
 			var zone := smoothstep(0.55 - river_coverage * 1.1, 0.8 - river_coverage * 1.1, _n_zone.get_noise_2d(x, z))
-			var gate := zone * (1.0 - smoothstep(water_max_land_height, water_max_land_height + 15.0, h))
+			var gate := zone * (1.0 - smoothstep(water_max_land_height, water_max_land_height + 6.0, h))
 			out = _basin(out, rn, river_width, river_depth, river_width * 1.4, 0.7, gate)
 	out = lerpf(h, out, sw)
 	if spawn_pond and water_enabled:
@@ -607,6 +705,18 @@ func is_water_at(x: float, z: float) -> bool:
 
 ## True in or right beside water (a river, a pond, the shore of a lake): trees and the like should not go here.
 ## How stony the ground is here (0..1): the stony regions, steep rock and the high rocky ground. Trees stay off it and rocks are scattered on it.
+## How cold it is here (0..1). Cold regions (and high ground) are snowy, and their water is frozen.
+@export var cold_regions := true
+@export var cold_snow := true                          # cold regions are covered in snow
+func cold_at(x: float, z: float) -> float:
+	if not cold_regions or _n_temp == null:
+		return 0.0
+	var t := smoothstep(0.6, 0.72, _n_temp.get_noise_2d(x, z) * 0.5 + 0.5)
+	if Vector2(x, z).length() < 260.0:
+		t = 0.0                                           # the start area stays mild
+	return t
+
+
 func stone_at(x: float, z: float) -> float:
 	var z2 := _n_zone2.get_noise_2d(x, z) * 0.5 + 0.5
 	var zone_stone := smoothstep(0.6, 0.72, z2)
@@ -666,7 +776,7 @@ func _range_height(x: float, z: float) -> float:
 		return 0.0
 	var t := 1.0 - rn / range_width                              # 1 on the spine, 0 at the foot
 	var prof := pow(t, 1.35)
-	var peaks := 0.45 + 0.75 * (1.0 - absf(_n_rpeak.get_noise_2d(x, z)))   # sharp peaks and saddles along the chain
+	var peaks := 0.45 + 0.75 * (1.0 - pow(_n_rpeak.get_noise_2d(x, z), 2.0))   # sharp peaks and saddles along the chain
 	var lump := 0.85 + 0.3 * (_n_ridge.get_noise_2d(x, z) * 0.5 + 0.5)
 	return range_height * prof * peaks * lump * zone * far_w
 
@@ -690,6 +800,8 @@ func height_at(x: float, z: float) -> float:
 				if h < target:
 					h = lerpf(h, target, 1.0 - smoothstep(0.0, bl, d))   # full height under the object, sloping back to the ground around it
 		i += 6
+	if not _edits.is_empty():
+		h += _edit_at(x, z)                              # ground the player has dug out or built up
 	return h
 
 
@@ -1101,6 +1213,11 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float, w: PackedFloat32Ar
 		_wmix(w, 3, rock_w * smoothstep(0.52, 0.74, _n_ridge.get_noise_2d(wx, wz) * 0.5 + 0.5) * 0.75)   # brown streaks in the grey rock
 	var snow_w := 0.0 if mountain_snow else smoothstep(snow_height, snow_height + 6.0, h) * smoothstep(0.45, 0.7, ny)
 	col = col.lerp(snow_color, snow_w)
+	if cold_snow and cold_regions and _n_temp != null:
+		var cold := cold_at(wx, wz)
+		if cold > 0.0 and not _ocean_or_wet(h):
+			snow_w = maxf(snow_w, cold * 0.92 * (1.0 - rock_w * 0.5))
+			col = col.lerp(snow_color, snow_w)
 	var snow_out := snow_w
 	if _tint_k < 1.0:
 		col = Color.WHITE.lerp(col, _tint_k)
@@ -1123,6 +1240,10 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float, w: PackedFloat32Ar
 		w[12] = snow_out
 		w[13] = lava_out
 	return Color(col.r, col.g, col.b, 1.0)
+
+
+func _ocean_or_wet(h: float) -> bool:
+	return h < water_level + 0.3
 
 
 func _any_ground_texture() -> bool:
@@ -1403,6 +1524,17 @@ uniform float rough = 1.0;
 uniform float has_grass_n = 0.0;
 uniform float grass_n_strength = 1.0;
 uniform float lava_glow = 1.6;
+vec2 lh22(vec2 p) { p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3))); return fract(sin(p) * 43758.5453); }
+float lcrack(vec2 p) {
+	vec2 i = floor(p); vec2 f = fract(p);
+	float d1 = 8.0; float d2 = 8.0;
+	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+		vec2 g = vec2(float(x), float(y));
+		float d = length(g + lh22(i + g) - f);
+		if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) { d2 = d; }
+	}
+	return d2 - d1;
+}
 varying vec3 wpos;
 varying vec3 wnrm;
 varying vec3 cc0;
@@ -1469,11 +1601,18 @@ void fragment() {
 	alb = mix(alb, paint, sl.x);                            // snow stays the painted white
 	alb *= brightness;
 	float lava = sl.y;
-	alb = mix(alb, vec3(0.06, 0.03, 0.02), lava * 0.85);
+	float lv = 0.0;
+	if (lava > 0.01) {
+		float cr = lcrack(wpos.xz * 0.35 + TIME * 0.01);
+		float cr2 = lcrack(wpos.xz * 0.9 - TIME * 0.015);
+		lv = clamp((1.0 - smoothstep(0.0, 0.2, cr)) + (1.0 - smoothstep(0.0, 0.12, cr2)) * 0.5, 0.0, 1.0);
+		lv *= smoothstep(0.05, 0.6, lava);                    // thin out toward the edge of the lava
+	}
+	alb = mix(alb, vec3(0.05, 0.03, 0.025) * (0.8 + 0.4 * lv), lava * 0.9);
 	ALBEDO = alb;
 	ROUGHNESS = rough;
 	SPECULAR = 0.2;
-	EMISSION = vec3(1.0, 0.38, 0.07) * lava * lava_glow * (0.5 + 1.6 * clamp(1.0 - lum_black * 1.6, 0.0, 1.0));
+	EMISSION = mix(vec3(1.0, 0.2, 0.03), vec3(1.0, 0.75, 0.25), lv * lv) * lv * lava * lava_glow * 2.4 + vec3(1.0, 0.3, 0.05) * lava * lava * 0.25;
 	if (has_grass_n > 0.5 && g > 0.1) {
 		NORMAL_MAP = texture(t_grass_n, wpos.xz / grass_tile).rgb;
 		NORMAL_MAP_DEPTH = grass_n_strength * g;
