@@ -15,6 +15,8 @@ static var auto_loading_screen := true                    # adds the loading scr
 
 
 static func start_game(tree: SceneTree, path: String, menu: Node = null) -> void:
+	if auto_loading_screen:
+		_show_loading_now(tree)                               # up before anything else, so it is on screen the moment Play is hit
 	if menu != null:                                          # the menu disappears at once, then the (slow) scene load happens
 		for c in menu.get_children():
 			if c is CanvasItem:
@@ -29,28 +31,34 @@ static func start_game(tree: SceneTree, path: String, menu: Node = null) -> void
 		if str(p) != "" and ResourceLoader.exists(str(p)):
 			tree.paused = false
 			tree.change_scene_to_file(str(p))
-			if auto_loading_screen:
-				await tree.process_frame
-				await tree.process_frame
-				_ensure_loading_screen(tree)
 			return
 	if menu != null:
 		for c in menu.get_children():
 			if c is CanvasItem:
 				c.visible = true
+	for n in tree.root.get_children():
+		if n.has_meta("play_loading"):
+			n.queue_free()
 	push_error("Could not find your game scene. Set 'game_scene' on the title screen to your world scene (the one with the player).")
 
 
 ## Makes a full-screen menu bigger on large / high-resolution screens. factor 0 = automatic (1.0 at 720p tall, up to 3x), or a number you choose.
 static func fit(c: Control, factor := 0.0) -> void:
 	c.set_anchors_preset(Control.PRESET_TOP_LEFT)
-	var apply := func():
+	var vp := c.get_viewport()
+	var apply := func() -> void:
+		if not is_instance_valid(c) or not c.is_inside_tree():
+			return                                            # the menu is gone (the game started): nothing to fit
 		var vs := c.get_viewport_rect().size
 		var s := factor if factor > 0.0 else clampf(vs.y / 720.0, 1.0, 3.0)
 		c.scale = Vector2(s, s)
 		c.size = vs / s
 	apply.call()
-	c.get_viewport().size_changed.connect(apply)
+	if vp != null:
+		vp.size_changed.connect(apply)
+		c.tree_exited.connect(func() -> void:
+			if is_instance_valid(vp) and vp.size_changed.is_connected(apply):
+				vp.size_changed.disconnect(apply))
 
 
 static func style_box(col: Color, radius := 10, border := Color(0, 0, 0, 0), bw := 0) -> StyleBoxFlat:
@@ -122,14 +130,17 @@ static func background(parent: Control, color: Color, image: Texture2D) -> void:
 	parent.add_child(v)
 
 
-static func _ensure_loading_screen(tree: SceneTree) -> void:
-	var cs := tree.current_scene
-	if cs == null:
-		return
-	for n in cs.find_children("*", "CanvasLayer", true, false):
-		var sc: Script = n.get_script()
-		if sc != null and (sc.resource_path.get_file() == "loading_screen.gd" or sc.resource_path == ""):
-			return                                                # the scene already has a loading screen
+## The loading screen goes on the window root (not the scene), so it survives the scene change and covers the whole wait.
+static func _show_loading_now(tree: SceneTree) -> void:
+	for n in tree.root.get_children():
+		if n.has_meta("play_loading"):
+			return
+	var ls := _make_loading_layer()
+	ls.set_meta("play_loading", true)
+	tree.root.add_child(ls)
+
+
+static func _make_loading_layer() -> CanvasLayer:
 	var scr: Script = null
 	var found := _find_file("res://", "loading_screen.gd", 0)
 	if found != "":
@@ -141,7 +152,8 @@ static func _ensure_loading_screen(tree: SceneTree) -> void:
 		scr = g
 	var ls := CanvasLayer.new()
 	ls.set_script(scr)
-	cs.add_child(ls)
+	ls.process_mode = Node.PROCESS_MODE_ALWAYS
+	return ls
 
 
 static func _find_file(dir: String, file_name: String, depth: int) -> String:
