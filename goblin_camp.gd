@@ -37,6 +37,8 @@ extends Node3D
 @export var goblins_medium := Vector2i(4, 5)
 @export var goblins_large := Vector2i(6, 7)
 @export var type_weights := {"goblin": 0.78, "goblin_runt": 0.14, "goblin_brute": 0.08}   # enemy types in a camp (names from enemy.gd's ENEMY_TYPES)
+@export var leader_type := "goblin_leader"            # the rare giant archer who can warp through shadow ("" for none)
+@export_range(0.0, 1.0) var leader_chance := 0.1       # chance a camp has one: about one camp in ten
 @export var chief_type := "goblin_chief"                 # a large camp has one of these; a medium camp sometimes has a brute (set to "" for none)
 @export var leash := 70.0                              # a goblin that chases you this far from its camp gives up and goes home
 @export var camp_respawn_time := 600.0                 # seconds before a goblin you killed is back at its camp
@@ -187,6 +189,10 @@ func _process(delta: float) -> void:
 			continue
 		if not _ground_ready(site):
 			continue
+		if _enemy == null and _enemy_node == null:
+			_resolve_enemy()
+			if _enemy == null and _enemy_node == null:
+				continue                                       # wait for the goblin to be found: a camp is never built empty
 		_build(key, site)
 	for key in _active.keys():
 		var s: PackedFloat32Array = (_active[key] as Dictionary)["site"]
@@ -1103,6 +1109,8 @@ func _hide_vfx(n: Node) -> void:
 
 
 func _camp_type(rng: RandomNumberGenerator, i: int, kind: int) -> String:
+	if i == 0 and leader_type != "" and rng.randf() < leader_chance:
+		return leader_type
 	if i == 0 and kind == 2 and chief_type != "":
 		return chief_type
 	if i == 0 and kind == 1 and rng.randf() < 0.5:

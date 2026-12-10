@@ -112,6 +112,7 @@ var _lod_begins := PackedFloat32Array([0.0, 0.0, 0.0]) # where each detail level
 var _lod_ends := PackedFloat32Array([0.0, 0.0, 0.0])
 
 var _meshes: Array[Mesh] = []
+var _meshes_snow: Array[Mesh] = []                     # white, snow-covered copies for the snowy regions
 var _bark_mat: StandardMaterial3D
 var _leaf_mat: StandardMaterial3D
 
@@ -252,7 +253,36 @@ func _load_resources() -> bool:
 		m.surface_set_material(1, _leaf_mat)           # surface 1 = blossom cards
 		_meshes.append(m)
 	inst.free()
+	# the snowy copies: pale bark and white, snow-heavy blossom
+	var lt := _whiten(leaf_tex, 0.85)
+	var bt := _whiten(bark_tex, 0.5)
+	var bm := _bark_mat.duplicate() as StandardMaterial3D
+	bm.albedo_texture = bt
+	bm.albedo_color = Color(1, 1, 1)
+	var lm := _leaf_mat.duplicate() as StandardMaterial3D
+	lm.albedo_texture = lt
+	lm.albedo_color = Color(1, 1, 1)
+	for m0 in _meshes:
+		var m2 := m0.duplicate() as Mesh
+		m2.surface_set_material(0, bm)
+		m2.surface_set_material(1, lm)
+		_meshes_snow.append(m2)
 	return true
+
+
+func _whiten(tex: Texture2D, amount: float) -> ImageTexture:
+	var im := tex.get_image()
+	if im.is_compressed():
+		im.decompress()
+	if maxi(im.get_width(), im.get_height()) > 512:
+		im.resize(512, int(512.0 * float(im.get_height()) / float(im.get_width())), Image.INTERPOLATE_BILINEAR)
+	im.convert(Image.FORMAT_RGBA8)
+	for y in im.get_height():
+		for x in im.get_width():
+			var c := im.get_pixel(x, y)
+			im.set_pixel(x, y, Color(lerpf(c.r, 0.94, amount), lerpf(c.g, 0.96, amount), lerpf(c.b, 1.0, amount), c.a))
+	im.generate_mipmaps()
+	return ImageTexture.create_from_image(im)
 
 
 ## Works out the seed and noise. Can be called at any time (enemy_spawner uses is_blocked_at early on).
@@ -606,7 +636,8 @@ func _add_lods(key: Vector2i, mask: int) -> void:
 			continue
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
-		mm.mesh = _meshes[lod]
+		var snowy := terrain != null and terrain.has_method("snowy_at") and float(terrain.call("snowy_at", _cell_centre(key).x, _cell_centre(key).z)) > 0.45
+		mm.mesh = (_meshes_snow[lod] if (snowy and _meshes_snow.size() > lod) else _meshes[lod])
 		mm.instance_count = n
 		mm.buffer = buf
 		var mmi := MultiMeshInstance3D.new()
@@ -696,6 +727,26 @@ func trees_in_radius(centre: Vector3, radius: float) -> PackedVector3Array:
 	return out
 
 
+var _marks := {}                                       # tree (rounded xz) -> chop mark nodes
+
+
+## An axe hit leaves a chop mark on the nearest trunk.
+func chop_mark_at(pos: Vector3, from: Vector3, max_dist := 3.0) -> void:
+	var best := Vector3.INF
+	var bd := max_dist
+	for tp in trees_in_radius(pos, max_dist):
+		var dd := Vector2(tp.x - pos.x, tp.z - pos.z).length()
+		if dd < bd:
+			bd = dd
+			best = tp
+	if not best.is_finite():
+		return
+	var key := Vector2i(roundi(best.x * 4.0), roundi(best.z * 4.0))
+	var arr: Array = _marks.get(key, [])
+	arr.append(ChopMarks.add(self, best, trunk_radius * 1.1, clampf(pos.y, best.y + 0.5, best.y + 2.2), from, arr.size() + key.x))
+	_marks[key] = arr
+
+
 ## Knocks down the standing tree closest to `pos` (within `max_dist`). `push` is the direction it falls in.
 ## Returns true if a tree was there. The tree topples as a real falling object if it is near you.
 func fell_tree_at(pos: Vector3, push: Vector3 = Vector3.ZERO, max_dist := 3.0) -> bool:
@@ -756,6 +807,17 @@ func fell_tree_at(pos: Vector3, push: Vector3 = Vector3.ZERO, max_dist := 3.0) -
 		if _body_keep.has(best_key):
 			_build_body(best_key)
 
+	var mk := Vector2i(roundi(p2[best_i].x * 4.0), roundi(p2[best_i].y * 4.0))
+	for m in _marks.get(mk, []):
+		if is_instance_valid(m) and (m as Node3D).global_position.y > at.y + 1.6:
+			(m as Node).queue_free()
+	if _meshes.size() > 1:                                 # the bottom of the trunk stays standing in the ground
+		var stump := MeshInstance3D.new()
+		stump.mesh = _meshes[1]
+		stump.top_level = true
+		stump.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		add_child(stump)
+		stump.global_transform = Transform3D(basis.scaled(Vector3(1.0, 0.25, 1.0)), at)
 	_spawn_falling_tree(at, basis, s, push)
 	return true
 

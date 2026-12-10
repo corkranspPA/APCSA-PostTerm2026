@@ -98,6 +98,8 @@ func _process(delta: float) -> void:
 		rotation.z = lerp(rotation.z, hip_rotation.z, delta * ads_speed)
 
 func shoot() -> void:
+	if player != null and player.has_meta("tool_equipped") and bool(player.get_meta("tool_equipped")):
+		return                                                    # a tool is equipped (sandbox.gd): no shooting
 	if use_mana and _stats != null:
 		if not _stats.has_mana(mana_cost):
 			return

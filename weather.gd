@@ -87,7 +87,7 @@ extends Node3D
 @export var tornado_height := 150.0
 @export var tornado_speed := 8.0                    # how fast it crosses the land
 @export var tornado_player_bias := 0.35             # 0 = wanders anywhere, 1 = heads straight at you
-@export var tornado_lifetime := 110.0               # seconds before it dies out
+@export var tornado_lifetime := 320.0               # seconds before it dies out
 @export var tornado_pull_radius := 55.0             # how far out it drags creatures and trees in
 
 @export_group("Damage")
@@ -396,6 +396,8 @@ func _weather_at(pos: Vector2) -> String:
 		out = "windstorm" if strength > 0.5 else "cloudy"
 	else:
 		out = "hail" if strength > 0.4 else "rain"
+	if terrain != null and terrain.has_method("snowy_at") and float(terrain.call("snowy_at", pos.x, pos.y)) > 0.4:
+		out = {"drizzle": "snow", "rain": "snow", "storm": "blizzard", "tornado": "blizzard", "hail": "snow"}.get(out, out)      # it snows instead of raining where the land is snowy
 	if severity <= 0.0 and SEVERE.has(out):
 		out = {"storm": "rain", "hail": "rain", "tornado": "rain", "blizzard": "snow", "windstorm": "cloudy"}.get(out, "cloudy")
 	elif severity < 1.0 and (out == "tornado" or out == "hail") and _rng.randf() > severity:
@@ -2005,13 +2007,13 @@ void vertex() {
 void fragment() {
 	vec2 p = vec2(vuv.x * 8.0 + tm * (1.2 + (1.0 - vt) * 3.5), vt * 5.0 - tm * 0.9);
 	float n = fbm_p(p);
-	vec3 col = mix(vec3(0.15, 0.14, 0.13), vec3(0.5, 0.46, 0.41), n) * (0.12 + 0.88 * light_level);
-	col = mix(col * 1.25, col, vt);
+	vec3 col = mix(vec3(0.03, 0.03, 0.035), vec3(0.17, 0.155, 0.14), n) * (0.1 + 0.9 * light_level);        // a dark funnel
+	col = mix(col * 1.1, col, vt);
 	float fres = abs(dot(normalize(NORMAL), normalize(VIEW)));
-	float a = (0.3 + 0.7 * n) * pow(clamp(fres, 0.0, 1.0), 0.45);
+	float a = (0.45 + 0.7 * n) * pow(clamp(fres, 0.0, 1.0), 0.4);
 	a *= smoothstep(0.0, 0.05, vt) * (1.0 - smoothstep(0.86, 1.0, vt)) * vis;
 	ALBEDO = col + vec3(0.7, 0.78, 1.0) * flash * 0.5;
-	ALPHA = clamp(a, 0.0, 0.93);
+	ALPHA = clamp(a, 0.0, 0.97);
 }
 """
 const DEBRIS_COUNT := 150
@@ -2168,7 +2170,7 @@ func _update_tornado(delta: float) -> void:
 	if not _tor_active:
 		return
 	_tor_age += delta
-	var alive := float(_tgt["tornado"]) > 0.5 and _tor_age < tornado_lifetime
+	var alive := (float(_tgt["tornado"]) > 0.5 or _tor_age < tornado_lifetime * 0.6) and _tor_age < tornado_lifetime      # it stays out for a good while even if the weather patch changes
 	_tor_size = move_toward(_tor_size, 1.0 if alive else 0.0, delta / (14.0 if alive else 9.0))
 	if not alive and _tor_size <= 0.0:
 		_tor_active = false

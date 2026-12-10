@@ -13,15 +13,26 @@ extends Node
 
 @export var enabled := true
 @export var reach := 9.0
-@export var dig_radius := 2.2
-@export var dig_depth := 0.45                          # metres taken off per dig tick
-@export var dig_interval := 0.12
-@export var starting_amount := 40                      # how much of each material you begin with
+@export var dig_radius := 1.9                          # the dug-out ball
+@export var dig_depth := 0.3                           # metres taken off per dig tick
+@export var dig_interval := 0.1
+@export var starting_amount := 40
+@export_group("Tool attacks")
+@export var damage_shovel := 10.0                    # tools also work as melee weapons on enemies
+@export var damage_pickaxe := 14.0
+@export var damage_axe := 18.0
+@export var melee_reach := 3.2
+@export_group("Stamina")
+@export var stamina_cost_shovel := 1.0                 # per swing
+@export var stamina_cost_pickaxe := 1.5
+@export var stamina_cost_axe := 1.2
+@export var stamina_cost_bucket := 0.4
+@export_group("")                      # how much of each material you begin with
 @export var autosave_seconds := 20.0
 @export var font: Font
 @export_group("Keys")
-@export var key_dig: Key = KEY_F                       # uses the selected tool
-@export var tool_keys := PackedInt32Array([KEY_1, KEY_2, KEY_3, KEY_4])
+@export var key_dig: Key = KEY_NONE                    # (no key: the tool is used with the left mouse button only)
+@export var tool_keys := PackedInt32Array([KEY_1, KEY_2, KEY_3, KEY_4, KEY_5])   # shovel, pickaxe, axe, bucket, blueprint (press the same key again to go back to your weapon)
 @export var key_fill: Key = KEY_G
 @export var key_build: Key = KEY_B
 @export var key_place: Key = KEY_V
@@ -32,7 +43,7 @@ extends Node
 @export var key_prev_mat: Key = KEY_Z
 @export var key_inventory: Key = KEY_I
 @export_group("Caves")
-@export var caves_enabled := true
+@export var caves_enabled := false                       # (old separate cave areas: off. Caves are now tunnels inside the ground)
 @export var cave_spacing := 110.0                      # one possible cave mouth per square this big
 @export var cave_chance := 0.6
 @export var cave_show_distance := 170.0
@@ -66,7 +77,9 @@ var _order: Array = []
 var _sel := 0
 var _shape := 0
 var _yaw := 0.0
-var _build := false
+var _build: bool:
+	get:
+		return _tool == 4
 var _pieces: Array = []
 var _ghost: MeshInstance3D
 var _mat_cache := {}
@@ -80,9 +93,17 @@ var _hotbar: HBoxContainer
 var _info: Label
 var _panel: PanelContainer
 var _grid: GridContainer
+var _shape_row: HBoxContainer
 var _inv_open := false
 var _fade: ColorRect
-var _tool := 0
+var _tool := -1                                        # -1 = your weapon, 0 shovel, 1 pickaxe, 2 axe, 3 bucket, 4 blueprint (build mode)
+var _swinging := false
+var _swing_t := 0.0
+var _hit_done := false
+var _pending_full := false
+var _weapons: Array = []
+var _us := 1.0
+var _fill_t := 0.0
 var _bucket_full := false
 var _tool_icons: Array = []
 var _tool_root: Node3D
@@ -91,7 +112,9 @@ var _swing := 0.0
 var _tree_nodes: Array = []
 var _fire_nodes: Array = []
 var _chop_hits := {}
-const TOOL_NAMES := ["Shovel", "Pickaxe", "Axe", "Bucket"]
+const TOOL_NAMES := ["Shovel", "Pickaxe", "Axe", "Bucket", "Blueprint"]
+const SWING_TIME := [0.7, 0.75, 0.75, 0.85]
+const SWING_HIT := [0.45, 0.45, 0.45, 0.32]
 # caves
 var _sites := {}
 var _site_t := 0.0
@@ -129,6 +152,12 @@ func _find_refs() -> void:
 		if n.has_method("edit_terrain") and n.has_method("height_at"):
 			terrain = n
 			break
+	_weapons.clear()
+	if player != null:
+		for n in player.find_children("*", "Node3D", true, false):
+			var sc: Script = n.get_script()
+			if sc != null and sc.resource_path.get_file() == "weapon.gd":
+				_weapons.append(n)
 	_tree_nodes.clear()
 	_fire_nodes.clear()
 	for n in get_tree().root.find_children("*", "Node", true, false):
@@ -153,11 +182,10 @@ func _unhandled_key_input(event: InputEvent) -> void:
 	elif _inv_open:
 		return
 	elif tool_keys.has(k):
-		_tool = tool_keys.find(k)
-		_refresh_tools()
+		var i := tool_keys.find(k)
+		_equip(-1 if _tool == i else i)
 	elif k == key_build:
-		_build = not _build
-		_refresh_ui()
+		_equip(-1 if _tool == 4 else 4)
 	elif k == key_next_mat:
 		_sel = (_sel + 1) % _order.size()
 		_refresh_ui()
@@ -175,6 +203,86 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		_remove()
 
 
+func _input(event: InputEvent) -> void:
+	if _tool >= 0 and event.is_action("fire"):
+		Input.action_release("fire")
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not _loaded or get_tree().paused or _inv_open or _tool < 0:
+		return
+	var mb := event as InputEventMouseButton
+	if mb == null or not mb.pressed:
+		return
+	if _build:
+		if mb.button_index == MOUSE_BUTTON_LEFT:
+			_place()                                     # left click builds the piece
+		elif mb.button_index == MOUSE_BUTTON_RIGHT:
+			_remove()                                    # right click destroys the piece you look at
+		elif mb.button_index == MOUSE_BUTTON_WHEEL_UP:
+			_sel = (_sel - 1 + _order.size()) % _order.size()
+			_refresh_ui()
+		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			_sel = (_sel + 1) % _order.size()
+			_refresh_ui()
+
+
+## Digging, mining and chopping tire you out: takes stamina from the player (false if there is too little left).
+func _spend_stamina(cost: float) -> bool:
+	if player == null or player.get("stamina") == null:
+		return true
+	var st := float(player.get("stamina"))
+	if st < cost * 0.6:
+		return false
+	player.set("stamina", maxf(st - cost, 0.0))
+	if player.get("stamina_regen_timer") != null:
+		player.set("stamina_regen_timer", float(player.get("stamina_regen_delay")))      # no regen for a moment after working
+	if player.has_signal("stats_changed"):
+		player.emit_signal("stats_changed")
+	return true
+
+
+func _equip(i: int) -> void:
+	_tool = i
+	_swinging = false
+	_pending_full = false
+	_set_weapon(i < 0)
+	_refresh_tools()
+	_refresh_ui()
+	if i >= 0:
+		_flash("%s equipped  (press %s again for your weapon)" % [TOOL_NAMES[i], OS.get_keycode_string(tool_keys[i])])
+
+
+func _set_weapon(on: bool) -> void:
+	if player != null:
+		player.set_meta("tool_equipped", not on)                  # weapon.gd checks this, so it cannot shoot while a tool is in your hand
+		_weapons.clear()
+		for n in player.find_children("*", "Node", true, false):
+			var sc: Script = n.get_script()
+			if sc != null and sc.resource_path.get_file() == "weapon.gd":
+				_weapons.append(n)
+	for w in _weapons:
+		if is_instance_valid(w):
+			(w as Node3D).visible = on
+			(w as Node).process_mode = Node.PROCESS_MODE_INHERIT if on else Node.PROCESS_MODE_DISABLED
+	if not on and player != null and player.get("is_zooming") != null:
+		player.set("is_zooming", false)
+	# the plain held block / viewmodel that stands in for the weapon is hidden while a tool is in your hand
+	var cam := get_viewport().get_camera_3d()
+	if cam != null:
+		for n in cam.find_children("*", "MeshInstance3D", true, false):
+			var mi := n as MeshInstance3D
+			if _tool_root != null and _tool_root.is_ancestor_of(mi):
+				continue
+			if on:
+				if mi.has_meta("sb_hidden"):
+					mi.visible = true
+					mi.remove_meta("sb_hidden")
+			elif mi.visible:
+				mi.visible = false
+				mi.set_meta("sb_hidden", true)
+
+
 func _process(delta: float) -> void:
 	if not _loaded:
 		return
@@ -188,17 +296,33 @@ func _process(delta: float) -> void:
 		_save()
 	if _inv_open or _in_cave and _cave_root == null:
 		return
+	if not _in_cave and natural_caves and terrain != null:
+		_natural_caves_step()
+	if not _vol_dirty.is_empty():
+		_rebuild_volumes()
+	_update_lamp()
 	_update_ghost()
 	_update_tool_model(delta)
+	if _tool >= 0 and Input.is_action_pressed("fire"):
+		Input.action_release("fire")                                # no shooting with a tool: the left button swings it
 	if not _in_cave and terrain != null:
-		_dig_t -= delta
-		if _dig_t <= 0.0:
-			if Input.is_physical_key_pressed(key_dig):
-				_dig_t = dig_interval
-				_use_tool()
-			elif Input.is_physical_key_pressed(key_fill):
-				_dig_t = dig_interval
-				_dig(false)
+		var click := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or (key_dig != KEY_NONE and Input.is_physical_key_pressed(key_dig))
+		var rclick := Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) or Input.is_physical_key_pressed(key_fill)
+		if _tool >= 0 and _tool <= 3 and click and not _swinging:
+			if _spend_stamina([stamina_cost_shovel, stamina_cost_pickaxe, stamina_cost_axe, stamina_cost_bucket][_tool]):
+				_swinging = true                                     # left click: swing the tool (the hit lands partway through)
+				_swing_t = 0.0
+				_hit_done = false
+			elif _fill_t <= 0.0:
+				_fill_t = 0.5
+				_flash("Out of stamina - rest a moment")
+		_fill_t -= delta
+		if _tool >= 0 and _tool <= 1 and rclick and _fill_t <= 0.0:
+			_fill_t = dig_interval                                   # right click with a shovel or pickaxe: build the ground up
+			_dig(false)
+		elif _tool < 0 and Input.is_physical_key_pressed(key_fill) and _fill_t <= 0.0:
+			_fill_t = dig_interval
+			_dig(false)
 		if caves_enabled:
 			_site_t -= delta
 			if _site_t <= 0.0:
@@ -227,8 +351,9 @@ func _is_ground_hit(hit: Dictionary) -> bool:
 	var col := hit["collider"] as Node
 	if col == null or col.is_in_group("sandbox_piece"):
 		return false
-	var p: Vector3 = hit["position"]
-	return absf(p.y - float(terrain.call("height_at", p.x, p.z))) < 2.5
+	if col is StaticBody3D:
+		return true                                     # ground, a dug hollow, rocks: any wall, floor or ceiling you can reach
+	return false
 
 
 func _ground_material(p: Vector3) -> String:
@@ -414,7 +539,6 @@ func _gain(m: String, n: int) -> void:
 
 func _use_tool() -> void:
 	var hit := _ray(reach)
-	_swing = 1.0
 	if hit.is_empty():
 		return
 	var p: Vector3 = hit["position"]
@@ -432,8 +556,13 @@ func _use_tool() -> void:
 		if n >= 3:
 			_remove_body(col)
 		return
+	if col != null and col.is_in_group("sandbox_ore"):
+		_mine_ore(col, p)
+		return
 	if _tool == 2:
 		_chop(p)
+		return
+	if _mine_rock(p):
 		return
 	if not _is_ground_hit(hit):
 		return
@@ -442,14 +571,571 @@ func _use_tool() -> void:
 	if hard != (_tool == 1):
 		_flash("Use the %s to dig %s" % ["pickaxe" if hard else "shovel", m])
 		return
-	terrain.call("edit_terrain", p, dig_radius, dig_depth)
+	var nrm: Vector3 = hit["normal"]
+	if nrm.y > 0.7:
+		terrain.call("dig_hole", p, 1.25, 0.9)                                # digging down makes a real round hole in the ground
+	else:
+		_carve(p - nrm * 0.6, 1.2)                                            # a wall or ceiling: a ball is dug out of the rock
 	_gain(m, 1)
-	if hard:
-		var r := randf()
-		if r < 0.03:
-			_gain("gold", 1)
-		elif r < 0.05:
-			_gain("crystal", 1)
+
+
+## The tool swing hits the nearest enemy in front of you (so you can still fight while holding a tool).
+## The pickaxe breaks the rock you are hitting (a few swings; big boulders take more) and gives stone, sometimes gold or crystal.
+func _mine_rock(p: Vector3) -> bool:
+	for n in _tree_nodes:
+		if not is_instance_valid(n) or not n.has_method("rock_near"):
+			continue
+		var rk: Dictionary = n.call("rock_near", p, 1.1)
+		if rk.is_empty():
+			continue
+		if _tool != 1:
+			_flash("Use the pickaxe to mine rocks")
+			return true
+		var key := "r" + str(rk["id"])
+		var need := 10 if bool(rk.get("boulder", false)) else clampi(int(float(rk["s"]) * 0.9) + 2, 3, 8)
+		var h := int(_chop_hits.get(key, 0)) + 1
+		_chop_hits[key] = h
+		_gain("stone", 1)
+		_rock_chips(p, 3)
+		if h < need:
+			n.call("shrink_rock", rk["id"], 1.0 - 0.8 * float(h) / float(need))      # it wears down a bit with every swing
+		if h >= need:
+			_chop_hits.erase(key)
+			n.call("mine_rock", rk["id"])
+			_gain("stone", clampi(int(float(rk["s"]) * 2.0), 3, 24))
+			if randf() < 0.18:
+				_gain("gold", 1)
+			if randf() < 0.1:
+				_gain("crystal", 1)
+			_rock_chips(rk["pos"] + Vector3(0, float(rk["r"]) * 0.5, 0), 14)
+			_flash("Rock broken")
+		return true
+	return false
+
+
+func _rock_chips(at: Vector3, count: int) -> void:
+	for i in count:
+		var mi := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		var sz := randf_range(0.07, 0.2)
+		bm.size = Vector3(sz, sz, sz)
+		mi.mesh = bm
+		mi.material_override = _material("stone")
+		mi.top_level = true
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		get_tree().current_scene.add_child(mi)
+		mi.global_position = at
+		var to := at + Vector3(randf_range(-1.2, 1.2), randf_range(0.2, 1.3), randf_range(-1.2, 1.2))
+		var tw := mi.create_tween()
+		tw.tween_property(mi, "global_position", to, 0.25).set_ease(Tween.EASE_OUT)
+		tw.tween_property(mi, "global_position:y", at.y - 0.3, 0.35).set_ease(Tween.EASE_IN)
+		tw.tween_callback(mi.queue_free)
+
+
+func _melee_hit() -> bool:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null or player == null:
+		return false
+	var fwd := -cam.global_transform.basis.z
+	var best: Node3D = null
+	var bd := melee_reach + 1.0
+	for e in get_tree().get_nodes_in_group("enemy"):
+		var n3 := e as Node3D
+		if n3 == null or n3.get("is_dead") == true or not n3.has_method("take_damage"):
+			continue
+		var centre := n3.global_position + Vector3(0, 1.0, 0)
+		var to := centre - cam.global_position
+		var d := to.length()
+		if d > melee_reach + 0.8 or d < 0.01:
+			continue
+		if to.normalized().dot(fwd) < 0.55:
+			continue                                            # not in front of you
+		if d < bd:
+			bd = d
+			best = n3
+	if best == null:
+		return false
+	var dmg: float = [damage_shovel, damage_pickaxe, damage_axe][_tool]
+	best.call("take_damage", dmg, best.global_position + Vector3(0, 1.0, 0), player)
+	return true
+
+
+# -------------------------------------------------------------------------------------------------
+# THE UNDERGROUND
+# Caves and sideways tunnels are real hollows inside the ground of the world: every spot you dig out (a ball) or a natural tunnel
+# (a string of balls) is stored as a sphere, and the rock around it is drawn as a smooth surface (marching through 16 m blocks).
+# Where a hollow reaches the open air the ground is cut back too (dig_sphere), so tunnels open onto hillsides and you can walk in.
+# -------------------------------------------------------------------------------------------------
+const VOL_N := 16
+@export_group("Natural caves")
+@export var natural_caves := true                         # cave systems are carved under hills and mountains around you
+@export var cave_cell := 90.0                             # one possible cave system per square this wide (metres)
+@export_range(0.0, 1.0) var natural_cave_chance := 0.65
+@export var cave_generate_range := 170.0                  # caves get carved this close to you
+@export var cave_tunnel_radius := 2.1
+@export var cave_min_height := 4.0                        # caves only start in ground higher than this
+@export_range(0.0, 1.0) var ore_chance := 0.3             # chance that a bit of tunnel wall has an ore vein
+@export var cave_lamp := true                             # a warm light follows you when you are underground
+@export var bucket_drain := 0.08                          # metres a pond's water drops for every bucket scooped from it
+@export_group("")
+var _cave_cells := {}                                     # squares whose caves have been made (saved, so they aren't dug again)
+var _cave_queue: Array = []                               # spheres waiting to be carved: [centre, radius]
+var _spheres: Array = []                                  # every hollow: Vector4(x, y, z, radius)
+var _sph_idx := {}                                        # Vector3i block -> indices into _spheres that touch it
+var _vol_dirty := {}                                      # blocks to redraw
+var _vol_nodes := {}
+var _ores := {}                                           # id -> {p, n, kind, node}; ore veins in tunnel walls (saved)
+var _ore_seq := 0
+var _lamp: OmniLight3D
+var _vn: FastNoiseLite
+
+
+func _vnoise() -> FastNoiseLite:
+	if _vn == null:
+		_vn = FastNoiseLite.new()
+		_vn.seed = 4242
+		_vn.frequency = 0.11
+	return _vn
+
+
+func _carve(p: Vector3, r: float) -> void:
+	_add_sphere(Vector4(p.x, p.y, p.z, r))
+	terrain.call("dig_sphere", p, r)                       # where the ball reaches the open air the ground is cut back
+
+
+func _add_sphere(s: Vector4) -> void:
+	var idx := _spheres.size()
+	_spheres.append(s)
+	var pad := s.w + 1.6
+	for bx in range(floori((s.x - pad) / VOL_N), floori((s.x + pad) / VOL_N) + 1):
+		for by in range(floori((s.y - pad) / VOL_N), floori((s.y + pad) / VOL_N) + 1):
+			for bz in range(floori((s.z - pad) / VOL_N), floori((s.z + pad) / VOL_N) + 1):
+				var k := Vector3i(bx, by, bz)
+				if not _sph_idx.has(k):
+					_sph_idx[k] = []
+				(_sph_idx[k] as Array).append(idx)
+				_vol_dirty[k] = true
+
+
+func _natural_caves_step() -> void:
+	var n := 0
+	while not _cave_queue.is_empty() and n < 4:
+		var it: Array = _cave_queue.pop_front()
+		_carve(it[0], float(it[1]))
+		n += 1
+	if not _cave_queue.is_empty() or player == null:
+		return
+	var pp := player.global_position
+	var c0 := Vector2i(floori((pp.x - cave_generate_range) / cave_cell), floori((pp.z - cave_generate_range) / cave_cell))
+	var c1 := Vector2i(floori((pp.x + cave_generate_range) / cave_cell), floori((pp.z + cave_generate_range) / cave_cell))
+	for i in range(c0.x, c1.x + 1):
+		for j in range(c0.y, c1.y + 1):
+			var key := Vector2i(i, j)
+			if _cave_cells.has(key):
+				continue
+			_cave_cells[key] = true
+			_plan_cave(key)
+			if not _cave_queue.is_empty():
+				return                                           # one cave system at a time
+
+
+func _plan_cave(cell: Vector2i) -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash(Vector3i(cell.x, cell.y, _world_seed)) | 1
+	if rng.randf() > natural_cave_chance:
+		return
+	var x0 := float(cell.x) * cave_cell
+	var z0 := float(cell.y) * cave_cell
+	# the mouth goes on a hillside: a spot that is high enough and slopes (so the tunnel can run into the hill)
+	var start := Vector3.INF
+	var into := Vector2.ZERO
+	for t in 16:
+		var x := x0 + rng.randf_range(12.0, cave_cell - 12.0)
+		var z := z0 + rng.randf_range(12.0, cave_cell - 12.0)
+		if Vector2(x, z).length() < 70.0:
+			continue
+		var h := float(terrain.call("height_at", x, z))
+		if h < cave_min_height or float(terrain.call("water_level_at", x, z)) > -1.0e8 or bool(terrain.call("is_wet_at", x, z, 6.0)):
+			continue
+		var gx := float(terrain.call("height_at", x + 3.0, z)) - float(terrain.call("height_at", x - 3.0, z))
+		var gz := float(terrain.call("height_at", x, z + 3.0)) - float(terrain.call("height_at", x, z - 3.0))
+		var gv := Vector2(gx, gz)
+		if gv.length() < 1.0:
+			continue                                              # too flat: no hillside to dig into
+		start = Vector3(x, h, z)
+		into = gv.normalized()                                    # uphill = into the hill
+		break
+	if not start.is_finite():
+		return
+	var plan: Array = []
+	_plan_tunnel(rng, plan, Vector2(start.x, start.z), into, rng.randi_range(38, 64), 0.0, true, true)
+	for s in plan:
+		_cave_queue.append([Vector3(s.x, s.y, s.z), s.w])
+	_plan_ore(rng, plan)
+
+
+## One tunnel: it climbs out to the open air at its mouth, then runs down into the hill, wandering; side tunnels branch off at different depths and
+## the ends open into round chambers.
+func _plan_tunnel(rng: RandomNumberGenerator, plan: Array, from: Vector2, dir0: Vector2, steps: int, depth0: float, can_branch: bool, is_main: bool) -> void:
+	var pos := from
+	var yaw := atan2(dir0.y, dir0.x)
+	var step := 1.5
+	var dive := rng.randf_range(2.0, 9.0) if is_main else rng.randf_range(-3.0, 5.0)         # how much deeper the tunnel gets by its end
+	var branch_a := rng.randi_range(steps / 4, steps / 2)
+	var branch_b := rng.randi_range(steps / 2, steps * 3 / 4)
+	var extra := depth0
+	for i in steps:
+		yaw += rng.randf_range(-0.32, 0.32)
+		pos += Vector2(cos(yaw), sin(yaw)) * step
+		var r := cave_tunnel_radius * rng.randf_range(0.8, 1.3)
+		var h := float(terrain.call("height_at", pos.x, pos.y))
+		extra = maxf(depth0 + dive * float(i) / float(steps), 0.0)
+		var full := r + 0.9 + extra + 0.6 * sin(float(i) * 0.37)               # how far under the ground the middle of the tunnel runs
+		var ramp := clampf(float(i) / 8.0, 0.0, 1.0) if is_main else 1.0       # at the mouth it climbs out to the open air
+		var depth := lerpf(0.1, full, ramp * ramp)
+		plan.append(Vector4(pos.x, h - depth, pos.y, r))
+		if i > 10 and rng.randf() < 0.045:
+			var cr := rng.randf_range(3.4, 5.0)                                # a round chamber off the tunnel
+			plan.append(Vector4(pos.x, h - cr - 1.0 - extra, pos.y, cr))
+		if can_branch and (i == branch_a or i == branch_b) and rng.randf() < 0.8:
+			var side := yaw + (PI * 0.5 if rng.randf() < 0.5 else -PI * 0.5) + rng.randf_range(-0.5, 0.5)
+			_plan_tunnel(rng, plan, pos, Vector2(cos(side), sin(side)), steps / 2, extra + 0.5, false, false)
+	var hf := float(terrain.call("height_at", pos.x, pos.y))
+	var big := rng.randf_range(4.0, 5.8)
+	plan.append(Vector4(pos.x, hf - big - 1.4 - extra, pos.y, big))            # the end opens into a chamber
+
+
+## Ore veins sit in the tunnel walls: dig them out with the pickaxe (gold in the shallower rock, crystal deeper down).
+func _plan_ore(rng: RandomNumberGenerator, plan: Array) -> void:
+	for sv in plan:
+		var s: Vector4 = sv
+		if rng.randf() > ore_chance:
+			continue
+		for t in 6:
+			var dir := Vector3(rng.randf_range(-1, 1), rng.randf_range(-0.8, 0.5), rng.randf_range(-1, 1)).normalized()
+			var q: Vector3 = Vector3(s.x, s.y, s.z) + dir * (s.w - 0.1)
+			var ok: bool = q.y < float(terrain.call("height_at", q.x, q.z)) - 1.2
+			if ok:
+				for ov in plan:                                                  # the wall must be solid: not inside another hollow
+					var o: Vector4 = ov
+					if o != s and Vector3(o.x, o.y, o.z).distance_to(q) < o.w + 0.35:
+						ok = false
+						break
+			if not ok:
+				continue
+			var depth: float = float(terrain.call("height_at", q.x, q.z)) - q.y
+			var kind := "crystal" if (depth > 6.0 and rng.randf() < 0.55) else "gold"
+			_add_ore(q, -dir, kind)
+			break
+
+
+func _add_ore(p: Vector3, n: Vector3, kind: String, id: int = -1) -> void:
+	if id < 0:
+		_ore_seq += 1
+		id = _ore_seq
+	else:
+		_ore_seq = maxi(_ore_seq, id)
+	var body := StaticBody3D.new()
+	body.collision_layer = 1
+	body.add_to_group("sandbox_ore")
+	body.set_meta("ore_id", id)
+	body.set_meta("kind", kind)
+	body.set_meta("hits", 0)
+	var rock := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.62
+	sm.height = 1.1
+	rock.mesh = sm
+	rock.material_override = _material("stone")
+	body.add_child(rock)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = id * 7919 + 13
+	var nm := _material(kind)
+	for i in 7:
+		var m := MeshInstance3D.new()
+		if kind == "crystal":
+			var pm := PrismMesh.new()
+			pm.size = Vector3(0.2, rng.randf_range(0.4, 0.8), 0.2)
+			m.mesh = pm
+		else:
+			var bm := BoxMesh.new()
+			var sz := rng.randf_range(0.18, 0.34)
+			bm.size = Vector3(sz, sz * 0.8, sz)
+			m.mesh = bm
+		m.material_override = nm
+		m.position = Vector3(rng.randf_range(-0.4, 0.4), rng.randf_range(0.0, 0.5), rng.randf_range(-0.4, 0.4))
+		m.rotation = Vector3(rng.randf_range(-0.6, 0.6), rng.randf() * TAU, rng.randf_range(-0.6, 0.6))
+		body.add_child(m)
+	var cs := CollisionShape3D.new()
+	var sh := SphereShape3D.new()
+	sh.radius = 0.75
+	cs.shape = sh
+	cs.position = Vector3(0, 0.25, 0)
+	body.add_child(cs)
+	get_tree().current_scene.add_child(body)
+	body.global_position = p
+	var up := n.normalized()
+	var side := up.cross(Vector3.RIGHT if absf(up.dot(Vector3.RIGHT)) < 0.9 else Vector3.FORWARD).normalized()
+	body.global_transform.basis = Basis(side, up, side.cross(up).normalized())      # grows out of the wall, into the tunnel
+	_ores[id] = {"p": p, "n": n, "kind": kind, "node": body}
+
+
+func _mine_ore(body: Node, p: Vector3) -> void:
+	var id := int(body.get_meta("ore_id"))
+	var kind := String(body.get_meta("kind"))
+	if _tool != 1:
+		_flash("Use the pickaxe to mine ore")
+		return
+	var h := int(body.get_meta("hits")) + 1
+	body.set_meta("hits", h)
+	_rock_chips(p, 4)
+	var need := 4
+	(body as Node3D).scale = Vector3.ONE * lerpf(1.0, 0.25, float(h) / float(need))         # it wears away with each swing
+	_gain("stone", 1)
+	if h >= need:
+		_gain(kind, randi_range(2, 4) if kind == "gold" else randi_range(1, 3))
+		_flash("%s ore mined" % kind.capitalize())
+		_rock_chips((body as Node3D).global_position, 14)
+		_ores.erase(id)
+		body.queue_free()
+
+
+var _hcache := {}                                          # ground heights by column, for the cave meshes
+
+
+func _hcol(x: int, z: int) -> float:
+	var k := Vector2i(x, z)
+	if _hcache.has(k):
+		return _hcache[k]
+	if _hcache.size() > 80000:
+		_hcache.clear()
+	var h := float(terrain.call("height_at", float(x), float(z)))
+	_hcache[k] = h
+	return h
+
+
+func _build_vol_block(blk: Vector3i) -> void:
+	if _vol_nodes.has(blk):
+		(_vol_nodes[blk] as Node).queue_free()
+		_vol_nodes.erase(blk)
+	var idxs: Array = _sph_idx.get(blk, [])
+	if idxs.is_empty():
+		return
+	var N := VOL_N
+	var M := N + 2
+	var C := M - 1                                          # cells per axis (indexed by their lowest corner)
+	var ox := blk.x * N
+	var oy := blk.y * N
+	var oz := blk.z * N
+	var f := PackedFloat32Array()
+	var ft := PackedFloat32Array()
+	var fc := PackedFloat32Array()
+	f.resize(M * M * M)
+	ft.resize(M * M * M)
+	fc.resize(M * M * M)
+	fc.fill(40.0)
+	var act := PackedByteArray()                            # cells that could hold a surface: near a hollow
+	act.resize(C * C * C)
+	for z in M:
+		for x in M:
+			var hh := _hcol(ox + x - 1, oz + z - 1)
+			for y in M:
+				ft[x + M * (y + M * z)] = hh - float(oy + y - 1)
+	for i in idxs:
+		var sp: Vector4 = _spheres[i]
+		var ext := sp.w + 1.6
+		var x0 := maxi(int(floor(sp.x - ext)) - ox + 1, 0)
+		var x1 := mini(int(ceil(sp.x + ext)) - ox + 1, M - 1)
+		var y0 := maxi(int(floor(sp.y - ext)) - oy + 1, 0)
+		var y1 := mini(int(ceil(sp.y + ext)) - oy + 1, M - 1)
+		var z0 := maxi(int(floor(sp.z - ext)) - oz + 1, 0)
+		var z1 := mini(int(ceil(sp.z + ext)) - oz + 1, M - 1)
+		for z in range(z0, z1 + 1):
+			var dz := float(oz + z - 1) - sp.z
+			for y in range(y0, y1 + 1):
+				var dy := float(oy + y - 1) - sp.y
+				var base := M * (y + M * z)
+				for x in range(x0, x1 + 1):
+					var dx := float(ox + x - 1) - sp.x
+					var d := sqrt(dx * dx + dy * dy + dz * dz) - sp.w
+					if d < fc[x + base]:
+						fc[x + base] = d
+				
+		for z in range(maxi(z0 - 1, 0), mini(z1, C - 1) + 1):
+			for y in range(maxi(y0 - 1, 0), mini(y1, C - 1) + 1):
+				for x in range(maxi(x0 - 1, 0), mini(x1, C - 1) + 1):
+					act[x + C * (y + C * z)] = 1
+	var neg_any := false
+	var pos_any := false
+	for i in f.size():
+		var v := minf(ft[i], fc[i])
+		f[i] = v
+		if v < 0.0:
+			neg_any = true
+		else:
+			pos_any = true
+	if not (neg_any and pos_any):
+		return
+	var vid := PackedInt32Array()
+	vid.resize(C * C * C)
+	vid.fill(-1)
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	var colr := PackedColorArray()
+	var o := Vector3(ox, oy, oz)
+	for z in C:
+		for y in C:
+			for x in C:
+				if act[x + C * (y + C * z)] == 0:
+					continue
+				var vals: Array[float] = []
+				var neg := 0
+				for ci in 8:
+					var co: Vector3i = CORNERS[ci]
+					var v := f[(x + co.x) + M * ((y + co.y) + M * (z + co.z))]
+					vals.append(v)
+					if v < 0.0:
+						neg += 1
+				if neg == 0 or neg == 8:
+					continue
+				var sum := Vector3.ZERO
+				var cnt := 0
+				for e in EDGES:
+					var v0: float = vals[e[0]]
+					var v1: float = vals[e[1]]
+					if (v0 < 0.0) != (v1 < 0.0):
+						var t := v0 / (v0 - v1)
+						var a: Vector3i = CORNERS[e[0]]
+						var b: Vector3i = CORNERS[e[1]]
+						sum += Vector3(a) + (Vector3(b) - Vector3(a)) * t
+						cnt += 1
+				var gp := Vector3(x, y, z) + sum / float(cnt)
+				var pos := o + gp - Vector3.ONE
+				vid[x + C * (y + C * z)] = verts.size()
+				verts.append(pos)
+				var xi := clampi(int(gp.x + 0.5), 1, M - 2)
+				var yi := clampi(int(gp.y + 0.5), 1, M - 2)
+				var zi := clampi(int(gp.z + 0.5), 1, M - 2)
+				var gx := f[(xi + 1) + M * (yi + M * zi)] - f[(xi - 1) + M * (yi + M * zi)]
+				var gy := f[xi + M * ((yi + 1) + M * zi)] - f[xi + M * ((yi - 1) + M * zi)]
+				var gz := f[xi + M * (yi + M * (zi + 1))] - f[xi + M * (yi + M * (zi - 1))]
+				var nrm := Vector3(gx, gy, gz)
+				nrm = nrm.normalized() if nrm.length() > 0.0001 else Vector3.UP
+				norms.append(nrm)                              # f is negative in the open air, so its gradient points into the rock
+				var surf := _hcol(roundi(pos.x), roundi(pos.z))
+				var depth := clampf((surf - pos.y) / 7.0, 0.0, 1.0)
+				var tone := 0.5 + 0.5 * _vnoise().get_noise_3d(pos.x * 1.7, pos.y * 1.7, pos.z * 1.7)
+				var rock := Color(0.36, 0.28, 0.21).lerp(Color(0.4, 0.38, 0.38), depth)
+				colr.append(rock.lerp(rock.darkened(0.3), tone * 0.8))
+	var idx := PackedInt32Array()
+	var axes := [[Vector3i(1, 0, 0), Vector3.RIGHT], [Vector3i(0, 1, 0), Vector3.UP], [Vector3i(0, 0, 1), Vector3.BACK]]
+	for z in range(1, M - 1):
+		for y in range(1, M - 1):
+			for x in range(1, M - 1):
+				if vid[x + C * (y + C * z)] < 0:
+					continue
+				var id := x + M * (y + M * z)
+				var v0 := f[id]
+				var inside := v0 < 0.0
+				for ax in axes:
+					var d: Vector3i = ax[0]
+					var id2 := (x + d.x) + M * ((y + d.y) + M * (z + d.z))
+					var v1 := f[id2]
+					if (v1 < 0.0) == inside:
+						continue
+					var t := v0 / (v0 - v1)
+					if lerpf(fc[id], fc[id2], t) > lerpf(ft[id], ft[id2], t) + 0.05:
+						continue                                # this surface is the plain ground, which the ground chunks already draw
+					var cells: Array
+					if d.x == 1:
+						cells = [Vector3i(x, y - 1, z - 1), Vector3i(x, y, z - 1), Vector3i(x, y, z), Vector3i(x, y - 1, z)]
+					elif d.y == 1:
+						cells = [Vector3i(x - 1, y, z - 1), Vector3i(x, y, z - 1), Vector3i(x, y, z), Vector3i(x - 1, y, z)]
+					else:
+						cells = [Vector3i(x - 1, y - 1, z), Vector3i(x, y - 1, z), Vector3i(x, y, z), Vector3i(x - 1, y, z)]
+					_vol_quad(idx, vid, C, cells, verts, (ax[1] as Vector3) * (-1.0 if inside else 1.0))
+	if idx.is_empty():
+		return
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = norms
+	arrays[Mesh.ARRAY_COLOR] = colr
+	arrays[Mesh.ARRAY_INDEX] = idx
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var body := StaticBody3D.new()
+	body.collision_layer = 1
+	body.add_to_group("sandbox_cavity")
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.material_override = _cav_material()
+	body.add_child(mi)
+	var cs := CollisionShape3D.new()
+	var sh := mesh.create_trimesh_shape()
+	(sh as ConcavePolygonShape3D).backface_collision = true
+	cs.shape = sh
+	body.add_child(cs)
+	get_tree().current_scene.add_child(body)
+	_vol_nodes[blk] = body
+
+
+func _vol_quad(idx: PackedInt32Array, vid: PackedInt32Array, C: int, cells: Array, verts: PackedVector3Array, wanted: Vector3) -> void:
+	var ids: Array = []
+	for c in cells:
+		var cc: Vector3i = c
+		var i := vid[cc.x + C * (cc.y + C * cc.z)]
+		if i < 0:
+			return
+		ids.append(i)
+	var a := verts[ids[0]]
+	var b := verts[ids[1]]
+	var d := verts[ids[2]]
+	var n := (b - a).cross(d - a)
+	if n.dot(wanted) > 0.0:                                  # (Godot draws clockwise faces as the front)
+		ids.reverse()
+	idx.append_array(PackedInt32Array([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]))
+
+
+func _rebuild_volumes() -> void:
+	if not _cave_queue.is_empty():
+		return                                               # a cave is still being carved: draw it once, when it is complete
+	var t0 := Time.get_ticks_usec()
+	for blk in _vol_dirty.keys():
+		_build_vol_block(blk)
+		_vol_dirty.erase(blk)
+		if Time.get_ticks_usec() - t0 > 6000:
+			return                                           # a few blocks a frame: never a hitch
+
+
+func _cav_material() -> StandardMaterial3D:
+	if _mat_cache.has("_cav"):
+		return _mat_cache["_cav"]
+	var m := StandardMaterial3D.new()
+	m.vertex_color_use_as_albedo = true
+	m.roughness = 1.0
+	m.cull_mode = BaseMaterial3D.CULL_BACK
+	_mat_cache["_cav"] = m
+	return m
+
+
+## A warm light that follows you when you are down in a tunnel.
+func _update_lamp() -> void:
+	if not cave_lamp or player == null or terrain == null:
+		return
+	var pp := player.global_position
+	var under := pp.y < float(terrain.call("height_at", pp.x, pp.z)) - 1.6
+	if _lamp == null:
+		_lamp = OmniLight3D.new()
+		_lamp.omni_range = 17.0
+		_lamp.light_energy = 2.4
+		_lamp.light_color = Color(1.0, 0.82, 0.55)
+		_lamp.shadow_enabled = false
+		_lamp.visible = false
+		add_child(_lamp)
+	_lamp.visible = under
+	if under:
+		_lamp.global_position = pp + Vector3(0, 1.2, 0)
 
 
 func _chop(p: Vector3) -> void:
@@ -475,6 +1161,8 @@ func _chop(p: Vector3) -> void:
 				var h := int(_chop_hits.get(key, 0)) + 1
 				_chop_hits[key] = h
 				_gain("wood", 1)
+				if h < 3:
+					n.call("chop_mark", best["id"], p.y, cam.global_position if cam != null else p)
 				if h >= 3:
 					if bool(n.call("chop_tree", best["id"], push)):
 						_gain("wood", 4)
@@ -491,6 +1179,8 @@ func _chop(p: Vector3) -> void:
 				var h2 := int(_chop_hits.get(key2, 0)) + 1
 				_chop_hits[key2] = h2
 				_gain("wood", 1)
+				if h2 < 3 and n.has_method("chop_mark_at"):
+					n.call("chop_mark_at", p, cam.global_position if cam != null else p)
 				if h2 >= 3:
 					if bool(n.call("fell_tree_at", p, push * 4.0, 3.0)):
 						_gain("wood", 4)
@@ -505,9 +1195,10 @@ func _use_bucket(hit: Dictionary) -> void:
 		on_water = float(terrain.call("water_level_at", p.x, p.z)) > -1.0e8
 	if not _bucket_full:
 		if on_water:
-			_bucket_full = true
+			_pending_full = true                                  # the water arrives in the bucket as it is lifted
+			terrain.call("drain_water", p.x, p.z, bucket_drain)   # ... and the pond or lake it came from sinks a little
 			_flash("Bucket filled")
-			_refresh_tools()
+			_scoop_water(p)
 		else:
 			_flash("Aim at water to fill the bucket")
 		return
@@ -517,6 +1208,29 @@ func _use_bucket(hit: Dictionary) -> void:
 	_bucket_full = false
 	_refresh_tools()
 	_pour(p)
+
+
+## A blob of water is scooped up from the surface and carried toward the bucket.
+func _scoop_water(p: Vector3) -> void:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	var mi := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.35
+	sm.height = 0.7
+	mi.mesh = sm
+	mi.material_override = _water_mat()
+	mi.top_level = true
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	get_tree().current_scene.add_child(mi)
+	mi.global_position = p
+	var tw := mi.create_tween()
+	tw.set_parallel(true)
+	var to := cam.global_position + (-cam.global_transform.basis.z) * 0.9 + Vector3(0.25, -0.5, 0)
+	tw.tween_property(mi, "global_position", to, 0.45).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_property(mi, "scale", Vector3(0.25, 0.25, 0.25), 0.45)
+	tw.chain().tween_callback(mi.queue_free)
 
 
 func _pour(p: Vector3) -> void:
@@ -551,10 +1265,10 @@ class ToolIcon extends Control:
 	var full := false
 	var key_text := "1"
 
-	func _init(k: int, t: String) -> void:
+	func _init(k: int, t: String, sz: float) -> void:
 		kind = k
 		key_text = t
-		custom_minimum_size = Vector2(70, 70)
+		custom_minimum_size = Vector2(sz, sz)
 		mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 	func _draw() -> void:
@@ -564,6 +1278,8 @@ class ToolIcon extends Control:
 		var wood := Color(0.62, 0.43, 0.22)
 		var iron := Color(0.78, 0.8, 0.85)
 		var k := size.x / 64.0
+		if kind == 3 and full:
+			pass
 		match kind:
 			0:
 				draw_line(Vector2(46, 10) * k, Vector2(26, 40) * k, wood, 5.0 * k)
@@ -579,8 +1295,16 @@ class ToolIcon extends Control:
 				if full:
 					draw_colored_polygon(PackedVector2Array([Vector2(18, 24) * k, Vector2(46, 24) * k, Vector2(45, 32) * k, Vector2(19, 32) * k]), Color(0.3, 0.6, 0.95))
 				draw_arc(Vector2(32, 24) * k, 16.0 * k, PI, TAU, 16, iron, 2.0 * k)
+			4:
+				draw_rect(Rect2(Vector2(10, 12) * k, Vector2(44, 40) * k), Color(0.15, 0.35, 0.7))
+				var ln := Color(0.8, 0.9, 1.0, 0.85)
+				for g in range(1, 4):
+					draw_line(Vector2(10 + g * 11, 12) * k, Vector2(10 + g * 11, 52) * k, ln, 1.0 * k)
+					draw_line(Vector2(10, 12 + g * 10) * k, Vector2(54, 12 + g * 10) * k, ln, 1.0 * k)
+				draw_rect(Rect2(Vector2(10, 12) * k, Vector2(44, 40) * k), Color.WHITE, false, 2.0 * k)
+				draw_rect(Rect2(Vector2(22, 24) * k, Vector2(20, 16) * k), ln, false, 2.0 * k)
 		var f := ThemeDB.fallback_font
-		draw_string(f, Vector2(5, 14), key_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color.WHITE)
+		draw_string(f, Vector2(6, 6 + 16.0 * k), key_text, HORIZONTAL_ALIGNMENT_LEFT, -1, int(16.0 * k), Color.WHITE)
 
 
 func _refresh_tools() -> void:
@@ -614,6 +1338,26 @@ func _part(parent: Node3D, mesh: Mesh, mat: Material, pos: Vector3, rot := Vecto
 	return mi
 
 
+## A simple blocky hand: a palm, four fingers wrapped round the grip and a thumb, with the grip running through the fist.
+func _add_hand(root: Node3D, at: Vector3) -> void:
+	var skin := StandardMaterial3D.new()
+	skin.albedo_color = Color(0.86, 0.66, 0.54)
+	skin.roughness = 0.8
+	var palm := BoxMesh.new()
+	palm.size = Vector3(0.09, 0.1, 0.075)
+	_part(root, palm, skin, at)
+	var fm := BoxMesh.new()
+	fm.size = Vector3(0.085, 0.022, 0.03)
+	for i in 4:
+		_part(root, fm, skin, at + Vector3(0.0, 0.036 - 0.024 * i, 0.05), Vector3.ZERO)
+	var tm := BoxMesh.new()
+	tm.size = Vector3(0.03, 0.026, 0.06)
+	_part(root, tm, skin, at + Vector3(-0.05, 0.03, 0.02), Vector3(0, 0.5, 0))
+	var wm := BoxMesh.new()
+	wm.size = Vector3(0.075, 0.1, 0.07)
+	_part(root, wm, skin, at + Vector3(0.0, -0.095, -0.01))                   # the wrist
+
+
 func _make_tool_model(kind: int) -> Node3D:
 	var root := Node3D.new()
 	var wood := _material("wood")
@@ -638,6 +1382,22 @@ func _make_tool_model(kind: int) -> Node3D:
 		tm.inner_radius = 0.125
 		tm.outer_radius = 0.135
 		_part(root, tm, iron, Vector3(0, 0.24, 0), Vector3(0.0, 0.0, 0.0))
+		_add_hand(root, Vector3(0.0, -0.05, 0.0))
+		return root
+	if kind == 4:
+		var pm := BoxMesh.new()
+		pm.size = Vector3(0.34, 0.5, 0.012)
+		var bmat := StandardMaterial3D.new()
+		bmat.albedo_color = Color(0.15, 0.4, 0.8)
+		bmat.emission_enabled = true
+		bmat.emission = Color(0.1, 0.3, 0.7)
+		bmat.emission_energy_multiplier = 0.6
+		_part(root, pm, bmat, Vector3(0, 0.25, 0))
+		var lm := BoxMesh.new()
+		lm.size = Vector3(0.22, 0.02, 0.014)
+		for yy in [0.1, 0.2, 0.3, 0.4]:
+			_part(root, lm, _material("snow"), Vector3(0, yy, 0))
+		_add_hand(root, Vector3(0.0, 0.0, 0.0))
 		return root
 	_part(root, hm, wood, Vector3(0, 0.3, 0))
 	match kind:
@@ -654,9 +1414,13 @@ func _make_tool_model(kind: int) -> Node3D:
 			_part(root, tip, iron, Vector3(0.27, 0.64, 0), Vector3(0, 0, -0.5))
 			_part(root, tip, iron, Vector3(-0.27, 0.64, 0), Vector3(0, 0, 0.5))
 		2:
-			var b3 := BoxMesh.new()
-			b3.size = Vector3(0.22, 0.17, 0.03)
-			_part(root, b3, iron, Vector3(0.1, 0.66, 0))
+			var b3 := BoxMesh.new()                       # the head: a thick poll on the handle ...
+			b3.size = Vector3(0.1, 0.13, 0.05)
+			_part(root, b3, iron, Vector3(0.0, 0.66, 0))
+			var edge := BoxMesh.new()                     # ... and the blade, which points the way the swing goes (to the left)
+			edge.size = Vector3(0.16, 0.22, 0.014)
+			_part(root, edge, iron, Vector3(-0.12, 0.66, 0))
+	_add_hand(root, Vector3(0, 0.3, 0))
 	return root
 
 
@@ -681,13 +1445,37 @@ func _update_models() -> void:
 				w.visible = _bucket_full
 
 
+# keyframes: [time, position, rotation] in camera space. Right-handed: the weapon's place is the lower right.
+const REST_P := Vector3(0.42, -0.5, -0.85)
+const REST_R := Vector3(-0.35, -0.35, -0.25)
+const KEYS := {
+	# axe and pickaxe: wind up high on the right, then a slow slash across the screen to the lower left
+	"slash": [[0.0, REST_P, REST_R], [0.28, Vector3(0.62, -0.12, -0.8), Vector3(-0.15, -0.2, -1.1)], [0.62, Vector3(-0.5, -0.6, -0.78), Vector3(-0.5, 0.2, 1.25)], [0.8, Vector3(-0.58, -0.66, -0.8), Vector3(-0.55, 0.25, 1.4)], [1.0, REST_P, REST_R]],
+	# shovel: lift, push down into the ground, pull back up
+	"dig": [[0.0, REST_P, REST_R], [0.2, Vector3(0.42, -0.34, -0.8), Vector3(-0.1, -0.25, -0.2)], [0.45, Vector3(0.22, -0.82, -1.2), Vector3(-1.35, -0.1, -0.05)], [0.58, Vector3(0.22, -0.82, -1.2), Vector3(-1.35, -0.1, -0.05)], [0.85, Vector3(0.36, -0.3, -0.95), Vector3(-0.55, -0.3, -0.2)], [1.0, REST_P, REST_R]],
+	# bucket: dip forward, scoop out and lift
+	"scoop": [[0.0, REST_P, REST_R], [0.32, Vector3(0.3, -0.72, -1.15), Vector3(-1.25, 0.0, 0.0)], [0.6, Vector3(0.22, -0.55, -1.3), Vector3(-0.7, 0.0, 0.0)], [0.85, Vector3(0.36, -0.4, -0.95), Vector3(-0.3, -0.3, -0.2)], [1.0, REST_P, REST_R]],
+}
+
+
+func _sample(keys: Array, t: float) -> Array:
+	for i in range(1, keys.size()):
+		var k1: Array = keys[i]
+		if t <= float(k1[0]):
+			var k0: Array = keys[i - 1]
+			var f := smoothstep(0.0, 1.0, inverse_lerp(float(k0[0]), float(k1[0]), t))
+			return [(k0[1] as Vector3).lerp(k1[1], f), (k0[2] as Vector3).lerp(k1[2], f)]
+	var last: Array = keys[keys.size() - 1]
+	return [last[1], last[2]]
+
+
 func _update_tool_model(delta: float) -> void:
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
 		return
 	if _tool_root == null:
 		_tool_root = Node3D.new()
-		for i in 4:
+		for i in 5:
 			var m := _make_tool_model(i)
 			_tool_root.add_child(m)
 			_tool_models.append(m)
@@ -696,18 +1484,36 @@ func _update_tool_model(delta: float) -> void:
 		if _tool_root.get_parent() != null:
 			_tool_root.get_parent().remove_child(_tool_root)
 		cam.add_child(_tool_root)
-	_tool_root.visible = not _in_cave or true
-	_swing = maxf(_swing - delta * 3.5, 0.0)
-	var sw := sin(_swing * PI)
+	_tool_root.visible = _tool >= 0
+	var pose: Array = [REST_P, REST_R]
+	if _swinging and _tool >= 0 and _tool <= 3:
+		_swing_t += delta / float(SWING_TIME[_tool])
+		if not _hit_done and _swing_t >= float(SWING_HIT[_tool]):
+			_hit_done = true
+			_use_tool()
+		if _pending_full and _swing_t >= 0.6:
+			_pending_full = false
+			_bucket_full = true
+			_refresh_tools()
+		if _swing_t >= 1.0:
+			_swinging = false
+			_swing_t = 0.0
+		else:
+			var kind := "slash" if _tool >= 1 and _tool <= 2 else ("dig" if _tool == 0 else "scoop")
+			pose = _sample(KEYS[kind], _swing_t)
+	else:
+		var bob := sin(Time.get_ticks_msec() * 0.002) * 0.008
+		pose = [REST_P + Vector3(0, bob, 0), REST_R]
 	_tool_root.scale = Vector3.ONE * 0.5
-	_tool_root.position = Vector3(-0.42, -0.5 + 0.04 * sw, -0.85 + 0.08 * sw)
-	_tool_root.rotation = Vector3(-0.35 - 0.9 * sw, 0.35, 0.3)
+	_tool_root.position = pose[0]
+	_tool_root.rotation = pose[1]
 
 
 # -------------------------------------------------------------------------------------------------
 # UI
 # -------------------------------------------------------------------------------------------------
 func _build_ui() -> void:
+	_us = clampf(get_viewport().get_visible_rect().size.y / 720.0, 1.0, 3.0)      # bigger icons on big / high-resolution screens
 	_ui = CanvasLayer.new()
 	_ui.layer = 21
 	add_child(_ui)
@@ -722,32 +1528,39 @@ func _build_ui() -> void:
 	vb.anchor_bottom = 1.0
 	vb.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	vb.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	vb.offset_bottom = -14
+	vb.offset_bottom = -14.0 * _us
 	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_theme_constant_override("separation", 6)
 	root.add_child(vb)
-	_info = GameUI.label("", 18, Color(1, 1, 1, 0.85), font)
+	_info = GameUI.label("", int(20.0 * _us), Color(1, 1, 1, 0.85), font)
 	_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(_info)
 	_hotbar = HBoxContainer.new()
 	_hotbar.alignment = BoxContainer.ALIGNMENT_CENTER
 	_hotbar.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_hotbar.add_theme_constant_override("separation", 6)
-	vb.add_child(_hotbar)
+	_hotbar.add_theme_constant_override("separation", int(8.0 * _us))
+	var rb := VBoxContainer.new()                           # bottom right: the materials above the tools
+	rb.anchor_left = 1.0
+	rb.anchor_right = 1.0
+	rb.anchor_top = 1.0
+	rb.anchor_bottom = 1.0
+	rb.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	rb.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	rb.offset_right = -18.0 * _us
+	rb.offset_bottom = -18.0 * _us
+	rb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	rb.add_theme_constant_override("separation", int(8.0 * _us))
+	root.add_child(rb)
+	_hotbar.alignment = BoxContainer.ALIGNMENT_END
+	rb.add_child(_hotbar)
 	var tb := HBoxContainer.new()
-	tb.anchor_left = 1.0
-	tb.anchor_right = 1.0
-	tb.anchor_top = 1.0
-	tb.anchor_bottom = 1.0
-	tb.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	tb.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	tb.offset_right = -18
-	tb.offset_bottom = -18
-	tb.add_theme_constant_override("separation", 8)
+	tb.alignment = BoxContainer.ALIGNMENT_END
+	tb.anchor_left = 0.0
+	tb.add_theme_constant_override("separation", int(8.0 * _us))
 	tb.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	root.add_child(tb)
-	for i in 4:
-		var ic := ToolIcon.new(i, str(i + 1))
+	rb.add_child(tb)
+	for i in 5:
+		var ic := ToolIcon.new(i, str(i + 1), 84.0 * _us)
 		ic.chosen = i == _tool
 		tb.add_child(ic)
 		_tool_icons.append(ic)
@@ -761,11 +1574,14 @@ func _build_ui() -> void:
 	var pv := VBoxContainer.new()
 	pv.add_theme_constant_override("separation", 10)
 	_panel.add_child(pv)
-	pv.add_child(GameUI.label("Inventory  (click a material to use it, I to close)", 22, Color(0.95, 0.62, 0.25), font))
+	pv.add_child(GameUI.label("Inventory  (click a material to use it, I to close)", int(30.0 * _us), Color(0.95, 0.62, 0.25), font))
+	_shape_row = HBoxContainer.new()
+	_shape_row.add_theme_constant_override("separation", int(10.0 * _us))
+	pv.add_child(_shape_row)
 	_grid = GridContainer.new()
-	_grid.columns = 2
-	_grid.add_theme_constant_override("h_separation", 14)
-	_grid.add_theme_constant_override("v_separation", 8)
+	_grid.columns = 5
+	_grid.add_theme_constant_override("h_separation", int(14.0 * _us))
+	_grid.add_theme_constant_override("v_separation", int(14.0 * _us))
 	pv.add_child(_grid)
 	_fade = ColorRect.new()
 	_fade.color = Color.BLACK
@@ -785,31 +1601,54 @@ func _refresh_ui() -> void:
 		var pc := PanelContainer.new()
 		var chosen := i == _sel
 		var sbx := GameUI.style_box(Color(0.05, 0.06, 0.09, 0.8), 8, Color(1, 0.8, 0.3) if chosen else Color(1, 1, 1, 0.15), 3 if chosen else 1)
-		sbx.content_margin_left = 4
-		sbx.content_margin_right = 4
-		sbx.content_margin_top = 4
-		sbx.content_margin_bottom = 3
+		sbx.content_margin_left = 5.0 * _us
+		sbx.content_margin_right = 5.0 * _us
+		sbx.content_margin_top = 5.0 * _us
+		sbx.content_margin_bottom = 4.0 * _us
 		pc.add_theme_stylebox_override("panel", sbx)
 		pc.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		var v := VBoxContainer.new()
 		v.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		pc.add_child(v)
 		var sw := ColorRect.new()
-		sw.custom_minimum_size = Vector2(26, 16)
+		sw.custom_minimum_size = Vector2(46.0 * _us, 28.0 * _us)
 		var col: Color = MATS[m]["c"]
 		sw.color = Color(col.r, col.g, col.b, 1.0)
 		sw.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		v.add_child(sw)
-		var l := GameUI.label(str(int(inv.get(m, 0))), 14, Color.WHITE, font)
+		var l := GameUI.label(str(int(inv.get(m, 0))), int(20.0 * _us), Color.WHITE, font)
 		l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		v.add_child(l)
 		_hotbar.add_child(pc)
 	var txt := "%s%s" % [String(_order[_sel]).capitalize(), "" if not _build else "  -  %s" % SHAPES[_shape]["n"]]
 	if _build:
-		txt = "BUILD: " + txt + "   (V place, C remove, R turn, T shape)"
+		txt = "BLUEPRINT: " + txt + "   (left click build, right click destroy, R turn, T shape, wheel material)"
+	elif _tool >= 0:
+		txt += "   (left click use %s, 1-5 tools, I inventory)" % String(TOOL_NAMES[_tool]).to_lower()
 	else:
-		txt += "   (F use tool, 1-4 tools, G fill, B build, I inventory)"
+		txt += "   (1-5 tools, I inventory)"
 	_info.text = txt
+	if _shape_row != null:
+		for c in _shape_row.get_children():
+			c.queue_free()
+		var bp := Button.new()
+		bp.text = "Blueprint (build mode)"
+		bp.custom_minimum_size = Vector2(300.0, 64.0) * _us
+		bp.add_theme_font_size_override("font_size", int(22.0 * _us))
+		bp.add_theme_stylebox_override("normal", GameUI.style_box(Color(0.15, 0.38, 0.75, 0.9), 10, Color(1, 0.8, 0.3) if _build else Color(1, 1, 1, 0.25), 3))
+		bp.pressed.connect(func() -> void:
+			_equip(-1 if _build else 4))
+		_shape_row.add_child(bp)
+		for i in SHAPES.size():
+			var sb := Button.new()
+			sb.text = String(SHAPES[i]["n"])
+			sb.custom_minimum_size = Vector2(130.0, 64.0) * _us
+			sb.add_theme_font_size_override("font_size", int(20.0 * _us))
+			sb.add_theme_stylebox_override("normal", GameUI.style_box(Color(0.2, 0.22, 0.28, 0.9), 10, Color(1, 0.8, 0.3) if i == _shape else Color(1, 1, 1, 0.15), 3))
+			sb.pressed.connect(func() -> void:
+				_shape = i
+				_refresh_ui())
+			_shape_row.add_child(sb)
 	if _grid != null:
 		for c in _grid.get_children():
 			c.queue_free()
@@ -817,10 +1656,10 @@ func _refresh_ui() -> void:
 			var m := String(_order[i])
 			var b := Button.new()
 			var col2: Color = MATS[m]["c"]
-			b.text = "%s   x %d" % [m.capitalize(), int(inv.get(m, 0))]
-			b.custom_minimum_size = Vector2(260, 38)
-			b.add_theme_font_size_override("font_size", 18)
-			b.add_theme_stylebox_override("normal", GameUI.style_box(Color(col2.r, col2.g, col2.b, 0.55), 8, Color(1, 0.8, 0.3) if i == _sel else Color(0, 0, 0, 0), 3))
+			b.text = "%s\n%d" % [m.capitalize(), int(inv.get(m, 0))]
+			b.custom_minimum_size = Vector2(190.0, 130.0) * _us
+			b.add_theme_font_size_override("font_size", int(24.0 * _us))
+			b.add_theme_stylebox_override("normal", GameUI.style_box(Color(col2.r, col2.g, col2.b, 0.6), 12, Color(1, 0.8, 0.3) if i == _sel else Color(0, 0, 0, 0), 4))
 			b.pressed.connect(func() -> void:
 				_sel = i
 				_refresh_ui())
@@ -858,7 +1697,16 @@ func _save() -> void:
 	var arr: Array = []
 	for v in ed:
 		arr.append(snappedf(v, 0.01))
-	f.store_string(JSON.stringify({"inv": inv, "edits": arr, "pieces": _pieces}))
+	var sph: Array = []
+	for q in _spheres:
+		sph.append([snappedf(q.x, 0.01), snappedf(q.y, 0.01), snappedf(q.z, 0.01), snappedf(q.w, 0.01)])
+	var ores: Array = []
+	for id in _ores:
+		var o: Dictionary = _ores[id]
+		var op: Vector3 = o["p"]
+		var on: Vector3 = o["n"]
+		ores.append([id, snappedf(op.x, 0.01), snappedf(op.y, 0.01), snappedf(op.z, 0.01), snappedf(on.x, 0.01), snappedf(on.y, 0.01), snappedf(on.z, 0.01), o["kind"]])
+	f.store_string(JSON.stringify({"inv": inv, "edits": arr, "pieces": _pieces, "sph": sph, "ore": ores, "ncg": _cave_cells.keys().map(func(k): return [(k as Vector2i).x, (k as Vector2i).y])}))
 
 
 func _load() -> void:
@@ -879,6 +1727,12 @@ func _load() -> void:
 			flat.append(float(v))
 		if flat.size() > 0:
 			terrain.call("set_edits", flat)
+	for c in d.get("ncg", []):
+		_cave_cells[Vector2i(int(c[0]), int(c[1]))] = true
+	for q in d.get("sph", []):
+		_add_sphere(Vector4(float(q[0]), float(q[1]), float(q[2]), float(q[3])))
+	for o in d.get("ore", []):
+		_add_ore(Vector3(float(o[1]), float(o[2]), float(o[3])), Vector3(float(o[4]), float(o[5]), float(o[6])), String(o[7]), int(o[0]))
 	for pd in d.get("pieces", []):
 		if typeof(pd) == TYPE_DICTIONARY and pd.has("p"):
 			_pieces.append(pd)
@@ -904,7 +1758,7 @@ func _site_at(c: Vector2i) -> Dictionary:
 	var rng := RandomNumberGenerator.new()
 	var sd := _hash3(c.x, c.y, _world_seed + 77)
 	rng.seed = sd
-	if rng.randf() > cave_chance:
+	if rng.randf() > natural_cave_chance:
 		return {}
 	for a in 6:
 		var x := (float(c.x) + rng.randf()) * cave_spacing

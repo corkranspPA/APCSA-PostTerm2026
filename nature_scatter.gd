@@ -25,6 +25,15 @@ extends Node3D
 @export var oak_density := 1.0                           # 1 = normal woods, 0 = none
 @export_range(6, 20) var leaf_segments := 12               # leaf clump smoothness (8 = chunky, 16 = round and detailed)
 @export var oak_clearings := 0.4                         # how much open ground between the woods (0 = trees everywhere evenly)
+@export_group("Oak model")
+@export var oak_use_sakura_model := true                # oaks use the same lush textured model as the sakura trees (needs sakura_lod.glb), in green
+@export var oak_model_path := "res://sakura_lod.glb"
+@export var oak_bark_path := "res://sakura_bark.jpg"
+@export var oak_leaf_path := "res://sakura_blossom.png"
+@export var oak_model_height := 6.0                     # how tall the model is made at size 1 (metres)
+@export var oak_leaf_hue := 0.27                        # 0.33 = pure green, 0.25 = yellow-green
+@export var oak_leaf_saturation := 1.35                 # more = richer green
+@export_group("")
 @export var oak_min_size := 0.85
 @export var oak_max_size := 1.6
 @export var rocks_enabled := true
@@ -48,15 +57,24 @@ extends Node3D
 var _seed := 0
 var _cells := {}                                          # Vector2i -> Node3D
 var _timer := 0.0
+var _rock_material: StandardMaterial3D = null                # rocks never glow: no emission, rim or shine
 var _rock_meshes: Array = []                              # [{mesh, aabb}]
 var _log_mesh: Mesh = null
 var _log_aabb := AABB()
 var _bark: StandardMaterial3D = null
 var _leaf: StandardMaterial3D = null
 var _oak_variants: Array = []                             # ArrayMesh x 5
+var _oak_variants_snow: Array = []                        # the same oaks, white with snow (used where the land is snowy)
+var _leaf_snow: StandardMaterial3D
+var _bark_snow: StandardMaterial3D
 var _trunk_variants: Array = []                           # the same oaks with no leaves, charred (stumps and burnt trunks)
 var _charred: StandardMaterial3D
 var _trees := {}                                          # cell -> every standing oak there (so fire can find and burn them)
+var _rocks := {}                                          # cell -> every rock there (so the pickaxe can find and break them)
+var _mined := {}                                          # rocks that have been broken, so they stay gone when the square is rebuilt
+var _cur_cell := Vector2i.ZERO
+var _cur_rock_n := 0
+var _cur_rocks: Array = []
 var _burned := {}                                         # oaks that have burned down, so they stay burnt when the square is rebuilt
 var _forest: FastNoiseLite
 var _rockn: FastNoiseLite
@@ -138,6 +156,7 @@ func _load_models() -> void:
 			if mi.mesh != null:
 				_rock_meshes.append({"mesh": mi.mesh, "aabb": mi.mesh.get_aabb()})
 		inst.free()
+		_rock_material = _plain_rock_material()
 	var ls := _pick(log_scene, "log.glb")
 	if ls != null:
 		var inst := ls.instantiate()
@@ -175,6 +194,8 @@ func _load_models() -> void:
 
 # ---------------------------------------------------------------- the oak, built from code
 func _make_oaks() -> void:
+	if oak_use_sakura_model and _make_model_oaks():
+		return
 	for v in 5:
 		var rng := RandomNumberGenerator.new()
 		rng.seed = _seed + 101 * v
@@ -187,6 +208,127 @@ func _make_oaks() -> void:
 		tm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, m.surface_get_arrays(0))
 		tm.surface_set_material(0, _charred)
 		_trunk_variants.append(tm)
+
+
+## The oaks from the sakura model: its bark and leaf cards, with the pink blossom picture turned into green leaves. Five shapes
+## come from the one model by stretching and turning it differently. False (and the code-built oaks are used) if the files are missing.
+func _make_model_oaks() -> bool:
+	var ps := load(oak_model_path) as PackedScene
+	var bark_tex := load(oak_bark_path) as Texture2D
+	var leaf_tex := load(oak_leaf_path) as Texture2D
+	if ps == null or bark_tex == null or leaf_tex == null:
+		return false
+	var inst := ps.instantiate()
+	var mi := inst.find_child("LOD0", true, false) as MeshInstance3D
+	if mi == null or mi.mesh == null or mi.mesh.get_surface_count() < 2:
+		inst.free()
+		return false
+	var src: Mesh = mi.mesh
+	inst.free()
+	var aabb := src.get_aabb()
+	var k := oak_model_height / maxf(aabb.size.y, 0.01)
+	var img := leaf_tex.get_image()
+	if img == null:
+		return false
+	if img.is_compressed():
+		img.decompress()
+	if maxi(img.get_width(), img.get_height()) > 1024:
+		img.resize(1024, int(1024.0 * float(img.get_height()) / float(img.get_width())), Image.INTERPOLATE_LANCZOS)
+	img.convert(Image.FORMAT_RGBA8)
+	for y in img.get_height():
+		for x in img.get_width():
+			var c := img.get_pixel(x, y)
+			if c.a < 0.02:
+				continue
+			var lum := c.r * 0.3 + c.g * 0.59 + c.b * 0.11
+			var hsv_s := clampf(maxf(c.s * oak_leaf_saturation, 0.5), 0.0, 0.85)
+			var g := Color.from_hsv(oak_leaf_hue + (lum - 0.6) * 0.07, hsv_s, clampf(lum * 0.78 + 0.1, 0.1, 0.9), c.a)
+			img.set_pixel(x, y, g)
+	img.generate_mipmaps()
+	_bark = StandardMaterial3D.new()
+	_bark.albedo_texture = bark_tex
+	_bark.albedo_color = Color(0.8, 0.74, 0.7)
+	_bark.roughness = 0.95
+	_bark.uv1_triplanar = true
+	_bark.uv1_scale = Vector3.ONE * 0.5
+	_bark.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	_leaf = StandardMaterial3D.new()
+	_leaf.albedo_texture = ImageTexture.create_from_image(img)
+	_leaf.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+	_leaf.alpha_scissor_threshold = 0.35
+	_leaf.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_leaf.roughness = 0.85
+	_leaf.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT_WRAP
+	_leaf.backlight_enabled = true
+	_leaf.backlight = Color(0.35, 0.45, 0.2)                    # sunlight glows through the leaves
+	_leaf.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	var base := Vector3(-(aabb.position.x + aabb.size.x * 0.5), -aabb.position.y - 0.4 / k, -(aabb.position.z + aabb.size.z * 0.5))
+	for v in 5:
+		var rng := RandomNumberGenerator.new()
+		rng.seed = _seed + 131 * v
+		var sx := rng.randf_range(0.9, 1.22)
+		var sy := rng.randf_range(0.92, 1.12)
+		var tfm := Transform3D(Basis(Vector3.UP, TAU * float(v) / 5.0 + rng.randf() * 0.6).scaled(Vector3(sx, sy, sx * rng.randf_range(0.9, 1.1))) * Basis.from_scale(Vector3.ONE * k), Vector3.ZERO)
+		tfm.origin = tfm.basis * base
+		var mesh := ArrayMesh.new()
+		var w2 := SurfaceTool.new()
+		w2.begin(Mesh.PRIMITIVE_TRIANGLES)
+		w2.append_from(src, 0, tfm)
+		w2.commit(mesh)
+		mesh.surface_set_material(0, _bark)
+		var l2 := SurfaceTool.new()
+		l2.begin(Mesh.PRIMITIVE_TRIANGLES)
+		l2.append_from(src, 1, tfm)
+		l2.commit(mesh)
+		mesh.surface_set_material(1, _leaf)
+		_oak_variants.append(mesh)
+		if _charred == null:
+			_charred = _bark.duplicate() as StandardMaterial3D
+			_charred.albedo_color = Color(0.14, 0.12, 0.11)
+		var tm := ArrayMesh.new()
+		tm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, mesh.surface_get_arrays(0))
+		tm.surface_set_material(0, _charred)
+		_trunk_variants.append(tm)
+	return true
+
+
+func _whiten(tex: Texture2D, amount: float) -> ImageTexture:
+	var im := tex.get_image()
+	if im.is_compressed():
+		im.decompress()
+	if maxi(im.get_width(), im.get_height()) > 512:
+		im.resize(512, int(512.0 * float(im.get_height()) / float(im.get_width())), Image.INTERPOLATE_BILINEAR)
+	im.convert(Image.FORMAT_RGBA8)
+	for y in im.get_height():
+		for x in im.get_width():
+			var c := im.get_pixel(x, y)
+			im.set_pixel(x, y, Color(lerpf(c.r, 0.93, amount), lerpf(c.g, 0.96, amount), lerpf(c.b, 1.0, amount), c.a))
+	im.generate_mipmaps()
+	return ImageTexture.create_from_image(im)
+
+
+## Snow-covered copies of the oaks, made once, for the snowy regions.
+func _make_snow_variants() -> void:
+	if not _oak_variants_snow.is_empty() or _oak_variants.is_empty():
+		return
+	_leaf_snow = _leaf.duplicate() as StandardMaterial3D
+	_bark_snow = _bark.duplicate() as StandardMaterial3D
+	if _leaf.albedo_texture != null:
+		_leaf_snow.albedo_texture = _whiten(_leaf.albedo_texture, 0.8)
+	_leaf_snow.albedo_color = Color(1, 1, 1)
+	_leaf_snow.backlight = Color(0.25, 0.28, 0.32)
+	if _bark.albedo_texture != null:
+		_bark_snow.albedo_texture = _whiten(_bark.albedo_texture, 0.45)
+	else:
+		_bark_snow.albedo_color = _bark.albedo_color.lerp(Color.WHITE, 0.5)
+	_bark_snow.albedo_color = Color(1, 1, 1)
+	for m in _oak_variants:
+		var src: ArrayMesh = m
+		var nm := ArrayMesh.new()
+		for i in src.get_surface_count():
+			nm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, src.surface_get_arrays(i))
+			nm.surface_set_material(i, _bark_snow if i == 0 else _leaf_snow)
+		_oak_variants_snow.append(nm)
 
 
 func _ring_pts(c: Vector3, r: float, sides: int, up: Vector3, rot: float) -> Array:
@@ -351,6 +493,7 @@ func _process(delta: float) -> void:
 			(_cells[k] as Node).queue_free()
 			_cells.erase(k)
 			_trees.erase(k)
+			_rocks.erase(k)
 
 
 func _hash2(a: int, b: int) -> int:
@@ -379,6 +522,10 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 		var fv := _forest.get_noise_2d(cc.x, cc.y) * 0.5 + 0.5                  # 0..1: where the woods are inside oak country
 		var wood := smoothstep(0.3 * oak_clearings + 0.05, 0.55, fv)
 		var count := int(round(wood * 13.0 * oak_density + rng.randf() * 1.5)) if biome > 0.02 else 0
+		var snowy := terrain.has_method("snowy_at") and float(terrain.call("snowy_at", cc.x, cc.y)) > 0.45
+		if snowy:
+			_make_snow_variants()
+		var variants: Array = _oak_variants_snow if (snowy and not _oak_variants_snow.is_empty()) else _oak_variants
 		var per_variant: Array = [[], [], [], [], []]
 		var stumps: Array = [[], [], [], [], []]
 		var items: Array = []
@@ -405,7 +552,7 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 			if _burned.has(id):
 				(stumps[v] as Array).append(Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3(s, s * 0.3, s)), Vector3(x, h, z)))
 				continue
-			var item := {"id": id, "pos": Vector3(x, h, z), "s": s, "v": v, "yaw": yaw, "tf": tf, "state": 0, "mm": null, "idx": 0, "cs": null, "root": root}
+			var item := {"id": id, "pos": Vector3(x, h, z), "s": s, "v": v, "yaw": yaw, "tf": tf, "state": 0, "snow": snowy, "mm": null, "idx": 0, "cs": null, "root": root}
 			(per_variant[v] as Array).append(tf)
 			item["idx"] = (per_variant[v] as Array).size() - 1
 			if tree_collision:
@@ -421,7 +568,7 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 		for v in 5:
 			var arr: Array = per_variant[v]
 			if not arr.is_empty():
-				var mm := _add_multi(root, _oak_variants[v], arr, tree_distance + cell_size)
+				var mm := _add_multi(root, variants[v], arr, tree_distance + cell_size)
 				for it in items:
 					if int(it["v"]) == v:
 						it["mm"] = mm
@@ -437,6 +584,9 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 		for i in _rock_meshes.size():
 			per_rock.append([])
 		var boulders: Array = []
+		_cur_cell = k
+		_cur_rock_n = 0
+		_cur_rocks = []
 		for n in count:
 			var x := x0 + rng.randf() * cell_size
 			var z := z0 + rng.randf() * cell_size
@@ -462,7 +612,11 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 			var arr: Array = per_rock[i]
 			if arr.is_empty():
 				continue
-			_add_multi(root, _rock_meshes[i]["mesh"], arr, rock_distance + cell_size)
+			var rmm := _add_multi(root, _rock_meshes[i]["mesh"], arr, rock_distance + cell_size, _rock_material)
+			for rr in _cur_rocks:
+				if int(rr["vi"]) == i:
+					rr["mm"] = rmm
+		_rocks[k] = _cur_rocks
 	# ---- fallen log
 	if logs_enabled and _log_mesh != null and near_rock and rng.randf() < log_chance:
 		var x := x0 + rng.randf() * cell_size
@@ -485,13 +639,36 @@ func _build_cell(k: Vector2i, pp: Vector3) -> Node3D:
 	return root
 
 
+func _plain_rock_material() -> StandardMaterial3D:
+	var m: StandardMaterial3D = null
+	if not _rock_meshes.is_empty():
+		var mesh: Mesh = _rock_meshes[0]["mesh"]
+		if mesh.get_surface_count() > 0 and mesh.surface_get_material(0) is StandardMaterial3D:
+			m = (mesh.surface_get_material(0) as StandardMaterial3D).duplicate() as StandardMaterial3D
+	if m == null:
+		m = StandardMaterial3D.new()
+		m.albedo_color = Color(0.48, 0.46, 0.44)
+	m.emission_enabled = false
+	m.rim_enabled = false
+	m.backlight_enabled = false
+	m.clearcoat_enabled = false
+	m.metallic = 0.0
+	m.metallic_specular = 0.2
+	m.roughness = 1.0
+	m.albedo_color = m.albedo_color.darkened(0.08)
+	return m
+
+
 func _place_rock(x: float, z: float, s: float, rng: RandomNumberGenerator, per_rock: Array, body: StaticBody3D, boulder: bool, boulders: Array) -> void:
+	var rid := Vector3i(_cur_cell.x, _cur_cell.y, _cur_rock_n)
+	_cur_rock_n += 1
 	if Vector2(x, z).length() < spawn_clear_radius:
 		return
 	if terrain.call("is_wet_at", x, z, 0.5):
 		return
 	var h: float = terrain.call("height_at", x, z)
 	var vi := rng.randi() % _rock_meshes.size()
+	var rec := {"id": rid, "pos": Vector3(x, h, z), "s": s, "vi": vi, "mm": null, "idx": 0, "cs": null, "r": 0.0}
 	if boulder:
 		vi = rng.randi() % _rock_meshes.size()
 	var aabb: AABB = _rock_meshes[vi]["aabb"]
@@ -500,18 +677,34 @@ func _place_rock(x: float, z: float, s: float, rng: RandomNumberGenerator, per_r
 	var basis := Basis(Vector3.UP, yaw) * Basis(Vector3.RIGHT, tilt.x) * Basis(Vector3.BACK, tilt.z)
 	var squash := rng.randf_range(0.8, 1.25)
 	basis = basis.scaled(Vector3(s, s * squash, s))
-	var sink := aabb.position.y * s * squash + aabb.size.y * s * squash * 0.18      # sits a little into the ground
-	(per_rock[vi] as Array).append(Transform3D(basis, Vector3(x, h - sink, z)))
+	var rr0 := maxf(aabb.size.x, aabb.size.z) * s * 0.42
+	var low := h
+	for a in 8:                                                  # on a slope the rock is set into the lowest ground under it, so it never hangs in the air
+		var ang := float(a) * TAU / 8.0
+		low = minf(low, float(terrain.call("height_at", x + cos(ang) * rr0 * 0.9, z + sin(ang) * rr0 * 0.9)))
+	var sink := aabb.position.y * s * squash + aabb.size.y * s * squash * 0.22      # sits a little into the ground
+	var rock_tf := Transform3D(basis, Vector3(x, minf(h, low + 0.1) - sink, z))
+	rec["tf"] = rock_tf
+	rec["gy"] = h
+	rec["cr"] = rr0
+	rec["r"] = maxf(aabb.size.x, aabb.size.z) * s * 0.42
+	rec["boulder"] = boulder
+	if _mined.has(rid):
+		return                                                 # this rock has been broken up
+	(per_rock[vi] as Array).append(rock_tf)
+	rec["idx"] = (per_rock[vi] as Array).size() - 1
+	_cur_rocks.append(rec)
 	if rock_collision and s > small_rock_collision_size:
 		var cs := CollisionShape3D.new()
 		var sp := SphereShape3D.new()
 		sp.radius = maxf(aabb.size.x, aabb.size.z) * s * 0.42
 		cs.shape = sp
-		cs.position = Vector3(x, h + sp.radius * 0.35, z)
+		cs.position = Vector3(x, h + sp.radius * 0.2, z)
 		body.add_child(cs)
+		rec["cs"] = cs
 
 
-func _add_multi(root: Node3D, mesh: Mesh, transforms: Array, vis_end: float) -> MultiMesh:
+func _add_multi(root: Node3D, mesh: Mesh, transforms: Array, vis_end: float, mat: Material = null) -> MultiMesh:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = mesh
@@ -520,6 +713,8 @@ func _add_multi(root: Node3D, mesh: Mesh, transforms: Array, vis_end: float) -> 
 		mm.set_instance_transform(i, transforms[i])
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
+	if mat != null:
+		mmi.material_override = mat
 	root.add_child(mmi)
 	mmi.global_transform = Transform3D.IDENTITY
 	return mm
@@ -590,9 +785,10 @@ func burn_start(id: Vector3i) -> void:
 	if not is_instance_valid(root):
 		return
 	var mi := MeshInstance3D.new()
-	mi.mesh = _oak_variants[int(it["v"])]
-	var lm := _leaf.duplicate() as StandardMaterial3D
-	var bm := _bark.duplicate() as StandardMaterial3D
+	var sn := bool(it.get("snow", false)) and not _oak_variants_snow.is_empty()
+	mi.mesh = (_oak_variants_snow if sn else _oak_variants)[int(it["v"])]
+	var lm := (_leaf_snow if sn else _leaf).duplicate() as StandardMaterial3D
+	var bm := (_bark_snow if sn else _bark).duplicate() as StandardMaterial3D
 	mi.set_surface_override_material(0, bm)
 	mi.set_surface_override_material(1, lm)
 	mi.top_level = true
@@ -602,6 +798,22 @@ func burn_start(id: Vector3i) -> void:
 	var tw := mi.create_tween().set_parallel(true)
 	tw.tween_property(lm, "albedo_color", Color(0.1, 0.07, 0.04), 9.0)
 	tw.tween_property(bm, "albedo_color", Color(0.18, 0.15, 0.13), 9.0)
+
+
+## An axe hit leaves a chop mark on the trunk (on the side facing `from`).
+func chop_mark(id: Vector3i, hit_y: float, from: Vector3) -> void:
+	var it := _find_tree(id)
+	if it.is_empty() or int(it["state"]) != 0:
+		return
+	var root := it["root"] as Node3D
+	if not is_instance_valid(root):
+		return
+	var p: Vector3 = it["pos"]
+	var sc := float(it["s"])
+	var marks: Array = it.get("marks", [])
+	var y := clampf(hit_y, p.y + 0.5, p.y + 1.7 * sc)
+	marks.append(ChopMarks.add(root, p, 0.38 * sc, y, from, marks.size() + id.z * 13))
+	it["marks"] = marks
 
 
 ## The player chops an oak down: it topples and lies there as a plain trunk, and is a stump when the square is rebuilt.
@@ -620,6 +832,17 @@ func chop_tree(id: Vector3i, push: Vector3 = Vector3.ZERO) -> bool:
 	var root := it["root"] as Node3D
 	if not is_instance_valid(root):
 		return true
+	var sc := float(it["s"])
+	var base: Vector3 = it["pos"]
+	for mk in it.get("marks", []):                              # the cuts above the stump fall with the tree; the low ones stay in the stump
+		if is_instance_valid(mk) and (mk as Node3D).global_position.y > base.y + 1.1 * sc:
+			(mk as Node).queue_free()
+	var stump := MeshInstance3D.new()                           # the trunk's bottom stays in the ground
+	stump.mesh = _trunk_variants[int(it["v"])]
+	stump.set_surface_override_material(0, _bark)
+	stump.top_level = true
+	root.add_child(stump)
+	stump.global_transform = Transform3D(Basis(Vector3.UP, float(it["yaw"])).scaled(Vector3(sc, sc * 0.3, sc)), base)
 	var node := MeshInstance3D.new()
 	node.mesh = _trunk_variants[int(it["v"])]
 	node.set_surface_override_material(0, _bark)
@@ -664,3 +887,60 @@ func burn_finish(id: Vector3i) -> void:
 	var tw := node.create_tween()
 	tw.tween_method(func(f: float) -> void:
 		node.global_transform = Transform3D(Basis(axis, f * deg_to_rad(86.0)) * start.basis, p), 0.0, 1.0, 2.2).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+
+
+# ---------------------------------------------------------------- mining rocks
+## The rock nearest a spot (within reach of a pickaxe swing): {id, pos, s, r, boulder}, or an empty dictionary.
+func rock_near(p: Vector3, radius: float = 1.0) -> Dictionary:
+	var best := {}
+	var bd := 1.0e9
+	var ck := Vector2i(floori(p.x / cell_size), floori(p.z / cell_size))
+	for i in range(ck.x - 1, ck.x + 2):
+		for j in range(ck.y - 1, ck.y + 2):
+			var list = _rocks.get(Vector2i(i, j))
+			if list == null:
+				continue
+			for rr in list:
+				if _mined.has(rr["id"]):
+					continue
+				var c: Vector3 = rr["pos"]
+				c.y += float(rr["r"]) * 0.35
+				var d := c.distance_to(p) - float(rr["r"])
+				if d < radius and d < bd:
+					bd = d
+					best = rr
+	return best
+
+
+## A pickaxe hit wears the rock down: it shrinks into the ground (f = 1 is whole, 0 is gone).
+func shrink_rock(id: Vector3i, f: float) -> void:
+	for k in _rocks.keys():
+		for rr in _rocks[k]:
+			if rr["id"] == id and not _mined.has(id):
+				f = clampf(f, 0.05, 1.0)
+				var tf: Transform3D = rr["tf"]
+				var g := Vector3((rr["pos"] as Vector3).x, float(rr["gy"]), (rr["pos"] as Vector3).z)
+				var nt := Transform3D(tf.basis * f, g + (tf.origin - g) * f)
+				var mm = rr["mm"]
+				if mm != null:
+					(mm as MultiMesh).set_instance_transform(int(rr["idx"]), nt)
+				var cs = rr["cs"]
+				if cs != null and is_instance_valid(cs):
+					((cs as CollisionShape3D).shape as SphereShape3D).radius = maxf(float(rr["cr"]) * f, 0.1)
+				return
+
+
+## Breaks a rock: it vanishes (it stays gone), leaving its collision open.
+func mine_rock(id: Vector3i) -> bool:
+	for k in _rocks.keys():
+		for rr in _rocks[k]:
+			if rr["id"] == id and not _mined.has(id):
+				_mined[id] = true
+				var mm = rr["mm"]
+				if mm != null:
+					(mm as MultiMesh).set_instance_transform(int(rr["idx"]), Transform3D(Basis.from_scale(Vector3.ZERO), rr["pos"]))
+				var cs = rr["cs"]
+				if cs != null and is_instance_valid(cs):
+					(cs as CollisionShape3D).set_deferred("disabled", true)
+				return true
+	return false

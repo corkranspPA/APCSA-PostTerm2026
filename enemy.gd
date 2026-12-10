@@ -217,8 +217,10 @@ const ENEMY_TYPES := {
 	"goblin":       {},
 	"goblin_runt":  {"size": 0.75, "health": 0.55, "damage": 0.7, "speed": 1.2},
 	"goblin_brute": {"size": 1.35, "health": 2.2, "damage": 1.6, "speed": 0.8, "tint": Color(0.85, 0.95, 0.8)},
-	"goblin_chief": {"size": 1.55, "health": 3.5, "damage": 2.0, "speed": 0.85, "tint": Color(0.8, 0.75, 0.7), "groups": ["boss"]},
+	"goblin_leader": {"size": 2.0, "health": 8.0, "damage": 3.0, "speed": 0.95, "tint": Color(0.7, 0.62, 0.85), "groups": ["boss", "goblin_leader"], "leader": true},
+	"goblin_chief": {"size": 1.55, "health": 3.5, "damage": 2.0, "speed": 0.85, "tint": Color(0.8, 0.75, 0.7), "groups": ["boss"], "leader": true},
 }
+var _leader: Node = null                             # the goblin leader's bow and shadow-warp powers (goblin_leader.gd)
 var variant_size := 1.0                              # the final size multiplier this enemy rolled (1.0 = normal)
 var _type_tint := Color.WHITE
 var _type_albedo := ""
@@ -425,7 +427,9 @@ func _physics_process(delta: float) -> void:
 				if global_position.distance_to(last_known_position) < 0.5:
 					state = State.IDLE
 			State.CHASING:
-				if can_see_player:
+				if _leader != null and _leader.is_inside_tree() and bool(_leader.call("tick", delta)):
+					pass                                            # the leader is busy with its bow or a shadow warp
+				elif can_see_player:
 					lost_sight_timer = lose_sight_grace
 					_hunt_timer = hunt_time
 					last_known_position = player.global_position
@@ -2168,6 +2172,10 @@ func _apply_variant() -> void:
 	_model_height = float(t.get("model_height", _model_height))
 	for g in t.get("groups", []):
 		add_to_group(String(g))
+	if bool(t.get("leader", false)):
+		_leader = Node.new()
+		_leader.set_script(load("res://goblin_leader.gd"))
+		add_child.call_deferred(_leader)
 
 	if absf(f_size - 1.0) > 0.001:
 		_resize_body(f_size)

@@ -10,7 +10,7 @@ extends Node
 @export var terrain: Node                              # the ground_chunks node (leave empty to find it)
 @export var player: Node3D                             # leave empty to use the node in group "player"
 @export var cell_size := 150.0                         # the world is divided into squares of this size
-@export_range(0.0, 1.0) var spawn_chance := 0.3        # chance that a square holds a lone goblin
+@export_range(0.0, 1.0) var spawn_chance := 0.0        # chance that a square holds a lone goblin (0: goblins live only in goblin camps)
 @export var render_distance := 170.0                   # a goblin only exists while you are this close to its spot
 @export var despawn_distance := 220.0                  # ...and is removed again once you are further than this
 @export var min_start_distance := 110.0                # no goblins this close to the world origin / your start

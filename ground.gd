@@ -78,25 +78,31 @@ var _edits := {}                                       # Vector2i (1 m cell) -> 
 var _dirty: Array = []                                 # [Rect2, frames left]: areas to rebuild again (a chunk being made on a thread would come back stale)
 
 
+var _edit_mutex := Mutex.new()                         # the worker threads read the edits while the game thread changes them
+var _has_edits := false
+
+
 func _edit_at(x: float, z: float) -> float:
-	var ed := _edits
 	var fx := floorf(x)
 	var fz := floorf(z)
 	var tx := x - fx
 	var tz := z - fz
 	var ix := int(fx)
 	var iz := int(fz)
-	var a := float(ed.get(Vector2i(ix, iz), 0.0))
-	var b := float(ed.get(Vector2i(ix + 1, iz), 0.0))
-	var c := float(ed.get(Vector2i(ix, iz + 1), 0.0))
-	var d := float(ed.get(Vector2i(ix + 1, iz + 1), 0.0))
+	_edit_mutex.lock()
+	var a := float(_edits.get(Vector2i(ix, iz), 0.0))
+	var b := float(_edits.get(Vector2i(ix + 1, iz), 0.0))
+	var c := float(_edits.get(Vector2i(ix, iz + 1), 0.0))
+	var d := float(_edits.get(Vector2i(ix + 1, iz + 1), 0.0))
+	_edit_mutex.unlock()
 	return lerpf(lerpf(a, b, tx), lerpf(c, d, tx), tz)
 
 
 ## Digs (amount > 0) or builds up (amount < 0) the ground in a round, soft-edged patch. Returns how much earth moved (cubic-metre-ish).
 func edit_terrain(p: Vector3, radius: float, amount: float) -> float:
-	var e := _edits.duplicate()
+	var e := _edits
 	var moved := 0.0
+	_edit_mutex.lock()
 	var r := ceili(radius)
 	var bx := int(floorf(p.x))
 	var bz := int(floorf(p.z))
@@ -110,28 +116,133 @@ func edit_terrain(p: Vector3, radius: float, amount: float) -> float:
 			var f := 1.0 - smoothstep(0.0, radius, dist)
 			var k := Vector2i(cx, cz)
 			var old := float(e.get(k, 0.0))
-			var nv := clampf(old - amount * f, -40.0, 40.0)
+			var nv := clampf(old - amount * f, -max_dig_depth, 14.0)
 			moved += absf(nv - old)
 			if absf(nv) < 0.01:
 				e.erase(k)
 			else:
 				e[k] = nv
-	_edits = e
+	_edit_mutex.unlock()
+	_has_edits = not _edits.is_empty()
 	refresh_rect(Rect2(p.x - radius - 4.0, p.z - radius - 4.0, radius * 2.0 + 8.0, radius * 2.0 + 8.0))
 	return moved
 
 
+@export var max_dig_depth := 14.0                    # how far the ground can be dug down (below that is bedrock: dig through it to reach the caves)
+var _redo := {}                                        # chunks to re-make in place after the ground was dug, so the ground under you never disappears
+
+
+## Digs out a ball of earth centred on p (on a slope, a wall or the ground alike): wherever the surface passes through the ball it is cut back to the ball's lower half.
+## Returns how many columns were cut.
+func dig_sphere(p: Vector3, r: float) -> int:
+	var cuts := {}
+	var bx := int(floorf(p.x))
+	var bz := int(floorf(p.z))
+	var ri := ceili(r)
+	for dx in range(-ri, ri + 2):
+		for dz in range(-ri, ri + 2):
+			var cx := bx + dx
+			var cz := bz + dz
+			var d2 := (float(cx) - p.x) * (float(cx) - p.x) + (float(cz) - p.z) * (float(cz) - p.z)
+			if d2 >= r * r:
+				continue
+			var s := sqrt(r * r - d2)
+			var yb := p.y - s
+			var yt := p.y + s
+			var h := height_at(float(cx), float(cz))
+			if h > yb and h < yt + 0.3:
+				cuts[Vector2i(cx, cz)] = yb - h
+	if cuts.is_empty():
+		return 0
+	_edit_mutex.lock()
+	for k in cuts:
+		var nv := clampf(float(_edits.get(k, 0.0)) + float(cuts[k]), -max_dig_depth, 14.0)
+		if absf(nv) < 0.01:
+			_edits.erase(k)
+		else:
+			_edits[k] = nv
+	_edit_mutex.unlock()
+	_has_edits = not _edits.is_empty()
+	refresh_rect(Rect2(p.x - r - 4.0, p.z - r - 4.0, r * 2.0 + 8.0, r * 2.0 + 8.0))
+	return cuts.size()
+
+
+## Digs a hole straight down at p: a round pit with a flat bottom and steep sides, depth metres deeper each time. (Not a bowl that lowers the area.)
+## Returns the new depth of the pit's middle below the original ground, or 0 if the ground there cannot be dug deeper.
+func dig_hole(p: Vector3, r: float, depth: float) -> float:
+	var bx := int(floorf(p.x))
+	var bz := int(floorf(p.z))
+	var ri := ceili(r)
+	var cuts := {}
+	var h0 := height_at(p.x, p.z)
+	for dx in range(-ri, ri + 2):
+		for dz in range(-ri, ri + 2):
+			var cx := bx + dx
+			var cz := bz + dz
+			var d := Vector2(float(cx) - p.x, float(cz) - p.z).length()
+			if d >= r:
+				continue
+			var w := 1.0 - smoothstep(r * 0.6, r, d)               # flat floor, then a steep edge
+			var hh := height_at(float(cx), float(cz))
+			var cut := -depth * w
+			if hh + cut < h0 - depth * 1.6:
+				cut = (h0 - depth * 1.6) - hh                         # a hole cannot be much deeper than its middle
+			if cut < -0.01:
+				cuts[Vector2i(cx, cz)] = cut
+	if cuts.is_empty():
+		return 0.0
+	_edit_mutex.lock()
+	var mid := 0.0
+	for k in cuts:
+		var old := float(_edits.get(k, 0.0))
+		var nv := clampf(old + float(cuts[k]), -max_dig_depth, 14.0)
+		if nv == old:
+			continue
+		if absf(nv) < 0.01:
+			_edits.erase(k)
+		else:
+			_edits[k] = nv
+	mid = float(_edits.get(Vector2i(bx, bz), 0.0))
+	_edit_mutex.unlock()
+	_has_edits = not _edits.is_empty()
+	refresh_rect(Rect2(p.x - r - 4.0, p.z - r - 4.0, r * 2.0 + 8.0, r * 2.0 + 8.0))
+	return -mid
+
+
 func refresh_rect(r: Rect2) -> void:
-	_rebuild_rect(r)
-	_dirty.append([r, 90])
+	for key in _chunks.keys():
+		var cr := Rect2((key.x - 0.5) * chunk_size, (key.y - 0.5) * chunk_size, chunk_size, chunk_size)
+		if cr.intersects(r):
+			_redo[key] = true
+
+
+func edit_depth_at(x: float, z: float) -> float:
+	return _edit_at(x, z)
+
+
+func _dispatch_redo() -> void:
+	for key in _redo.keys():
+		if _jobs.size() >= max_jobs:
+			return
+		if not _chunks.has(key):
+			_redo.erase(key)
+			continue
+		if _jobs.has(key):
+			continue                                        # being made right now with the old ground: do it again after
+		var tier := int((_chunks[key] as Dictionary)["data"]["tier"])
+		_redo.erase(key)
+		var id := WorkerThreadPool.add_task(_job.bind(key, tier), false, "terrain chunk")
+		_jobs[key] = { "id": id, "regen": true }
 
 
 func get_edits() -> PackedFloat32Array:
 	var out := PackedFloat32Array()
+	_edit_mutex.lock()
 	for k in _edits:
 		out.append(float((k as Vector2i).x))
 		out.append(float((k as Vector2i).y))
 		out.append(float(_edits[k]))
+	_edit_mutex.unlock()
 	return out
 
 
@@ -141,11 +252,12 @@ func set_edits(flat: PackedFloat32Array) -> void:
 	while i + 2 < flat.size():
 		e[Vector2i(int(flat[i]), int(flat[i + 1]))] = flat[i + 2]
 		i += 3
+	_edit_mutex.lock()
 	_edits = e
+	_edit_mutex.unlock()
+	_has_edits = not e.is_empty()
 	for key in _chunks.keys():
-		if not _jobs.has(key):
-			((_chunks[key] as Dictionary)["node"] as Node).queue_free()
-			_chunks.erase(key)
+		_redo[key] = true
 
 
 func _tick_dirty() -> void:
@@ -193,6 +305,12 @@ func _tick_dirty() -> void:
 @export var river_width := 0.03                        # roughly 12 m each side at the default (in noise units)
 @export var river_depth := 7.0
 @export_range(0.0, 1.0) var river_coverage := 0.55     # how much of the world can have rivers (lower = fewer, longer gaps)
+@export var highland_ponds_enabled := true             # separate little lakes with their own water level, sitting on hills and mountains
+@export_range(0.0, 1.0) var highland_pond_chance := 0.55
+@export var highland_pond_spacing := 110.0
+@export var highland_pond_min_radius := 7.0
+@export var highland_pond_max_radius := 18.0
+@export var highland_pond_depth := 2.6
 @export var water_max_land_height := 2.0               # lakes, ponds and rivers fade out on ground higher than this (so none on mountains)
 @export_group("Ground materials")
 @export var materials_enabled := true                  # patches of bare dirt, gravel, dry sand, clay, mossy rock and volcanic ash
@@ -225,8 +343,8 @@ var _camp_mtx := Mutex.new()
 
 @export_group("Goblin camps")
 @export var camps_enabled := true                      # flat clearings for goblin camps (goblin_camps.gd builds the camps on them)
-@export var camp_cell_size := 480.0                    # at most one camp per square of this size
-@export_range(0.0, 1.0) var camp_chance := 0.5         # chance that a square has a camp (if the ground there is flat enough and dry)
+@export var camp_cell_size := 300.0                    # at most one camp per square of this size
+@export_range(0.0, 1.0) var camp_chance := 0.8         # chance that a square has a camp (if the ground there is flat enough and dry)
 @export var camp_start_clear := 170.0                  # no camps this close to the world origin / your start
 
 @export_group("Snow build-up")
@@ -338,6 +456,8 @@ var _n_patch: FastNoiseLite
 var _n_biome: FastNoiseLite
 var _n_zone1: FastNoiseLite
 var _n_zone2: FastNoiseLite
+var water_version := 0                                    # goes up every time a body of water is drained, so the water drawing knows to refresh
+var _hp_drain := {}                                       # highland pond key -> metres its water has dropped
 var _n_temp: FastNoiseLite
 var _n_water: FastNoiseLite
 var _n_warp: FastNoiseLite
@@ -460,8 +580,8 @@ func _process(delta: float) -> void:
 			for ox in [-250.0, 0.0, 250.0]:
 				for oz in [-250.0, 0.0, 250.0]:
 					rivers.prewarm(fp.x + ox, fp.z + oz)
-	if not _dirty.is_empty():
-		_tick_dirty()
+	if not _redo.is_empty():
+		_dispatch_redo()
 	_collect_jobs(installs_per_frame)
 	_dispatch_jobs()
 	_build_meshes(meshes_per_frame)
@@ -661,6 +781,8 @@ func _carve_water(x: float, z: float, h: float) -> float:
 			var zone := smoothstep(0.55 - river_coverage * 1.1, 0.8 - river_coverage * 1.1, _n_zone.get_noise_2d(x, z))
 			var gate := zone * (1.0 - smoothstep(water_max_land_height, water_max_land_height + 6.0, h))
 			out = _basin(out, rn, river_width, river_depth, river_width * 1.4, 0.7, gate)
+	if highland_ponds_enabled:
+		out = _highland_carve(x, z, out)
 	out = lerpf(h, out, sw)
 	if spawn_pond and water_enabled:
 		var pdx := x - spawn_pond_offset.x
@@ -677,6 +799,92 @@ func _carve_water(x: float, z: float, h: float) -> float:
 	return out
 
 
+## The highland pond of one grid cell: (x, z, radius, water level), radius 0 when the cell has none. Each sits in a hollow with
+## its own level and a raised rim, so it holds water wherever it is, even high on a mountain.
+func _highland_pond(i: int, j: int) -> Vector4:
+	if _hfrac(_seed + 301, i, j) >= highland_pond_chance:
+		return Vector4(0, 0, 0, 0)
+	var rr := lerpf(highland_pond_min_radius, highland_pond_max_radius, _hfrac(_seed + 302, i, j))
+	var margin := minf(highland_pond_max_radius * 2.0 + 10.0, highland_pond_spacing * 0.5 - 1.0)
+	var qx := float(i) * highland_pond_spacing + margin + (highland_pond_spacing - 2.0 * margin) * _hfrac(_seed + 303, i, j)
+	var qz := float(j) * highland_pond_spacing + margin + (highland_pond_spacing - 2.0 * margin) * _hfrac(_seed + 304, i, j)
+	var hc := _base_height(qx, qz)
+	if hc < water_max_land_height + 1.0:
+		return Vector4(0, 0, 0, 0)                       # low ground is the job of the lakes, rivers and sea
+	if sqrt(qx * qx + qz * qz) < spawn_flat_radius * 4.0:
+		return Vector4(0, 0, 0, 0)
+	var lo := hc
+	var hi := hc
+	for k in 6:
+		var a := TAU * float(k) / 6.0
+		var hh := _base_height(qx + cos(a) * rr * 1.2, qz + sin(a) * rr * 1.2)
+		lo = minf(lo, hh)
+		hi = maxf(hi, hh)
+	if hi - lo > rr * 0.55:
+		return Vector4(0, 0, 0, 0)                       # too steep to hold a pool
+	return Vector4(qx, qz, rr, lerpf(lo, hi, 0.35) - 0.2)
+
+
+func _highland_cell_near(x: float, z: float, pad: float) -> Vector4:
+	var i0 := floori((x - pad) / highland_pond_spacing)
+	var i1 := floori((x + pad) / highland_pond_spacing)
+	var j0 := floori((z - pad) / highland_pond_spacing)
+	var j1 := floori((z + pad) / highland_pond_spacing)
+	for i in range(i0, i1 + 1):
+		for j in range(j0, j1 + 1):
+			var p := _highland_pond(i, j)
+			if p.z > 0.0:
+				var d := Vector2(x - p.x, z - p.y).length()
+				if d < p.z * 1.3 + pad:
+					return p
+	return Vector4(0, 0, 0, 0)
+
+
+func _highland_carve(x: float, z: float, h: float) -> float:
+	var p := _highland_cell_near(x, z, 12.0)
+	if p.z <= 0.0:
+		return h
+	var reff := p.z
+	var d := Vector2(x - p.x, z - p.y).length()
+	var level := p.w
+	var e := d - reff
+	if e < 0.0:
+		var floor_y := level - highland_pond_depth * (1.0 - smoothstep(reff * 0.4, reff, d))
+		return floor_y
+	var bank := 12.0
+	if e > bank:
+		return h
+	var w := smoothstep(0.0, 6.0, e)
+	var tgt := maxf(h, level + 0.7)
+	var mixed := lerpf(level, tgt, w)
+	return lerpf(mixed, h, smoothstep(6.0, bank, e))
+
+
+## Scooping water takes it out of the pond or lake it came from: its level drops by amount (metres). False for the sea and rivers.
+func drain_water(x: float, z: float, amount: float) -> bool:
+	var p := _highland_cell_near(x, z, 2.0)
+	if p.z > 0.0 and Vector2(x - p.x, z - p.y).length() < p.z + 1.5:
+		var k := Vector2i(int(p.x), int(p.y))
+		_hp_drain[k] = minf(float(_hp_drain.get(k, 0.0)) + amount, highland_pond_depth * 0.85)
+		water_version += 1
+		return true
+	if rivers != null and rivers.drain_pond_at(x, z, amount):
+		water_version += 1
+		return true
+	return false
+
+
+## The level of a highland pond's water at a spot, NAN when the spot is not in one.
+func _highland_surface(x: float, z: float, margin: float = 0.0) -> float:
+	var p := _highland_cell_near(x, z, 4.0)
+	if p.z <= 0.0:
+		return NAN
+	var reff := p.z
+	if Vector2(x - p.x, z - p.y).length() < reff + margin:
+		return p.w - float(_hp_drain.get(Vector2i(int(p.x), int(p.y)), 0.0))
+	return NAN
+
+
 ## The height of the water surface at a spot (a river, a pond or the lake / sea), or -1e9 where there is no water.
 func water_level_at(x: float, z: float) -> float:
 	if not water_enabled:
@@ -686,6 +894,9 @@ func water_level_at(x: float, z: float) -> float:
 		var s := rivers.surface_at(x, z)
 		if not is_nan(s) and h < s + water_rise - 0.02:
 			return s + water_rise
+	var hp := _highland_surface(x, z)
+	if not is_nan(hp) and h < hp + water_rise - 0.02:
+		return hp + water_rise
 	if h < water_level + water_rise - 0.02:
 		return water_level + water_rise
 	return -1e9
@@ -717,6 +928,13 @@ func cold_at(x: float, z: float) -> float:
 	return t
 
 
+## How snowy the land is here (0..1): the cold regions and the high ground above the snow line. Trees wear snow and rain turns to snow here.
+func snowy_at(x: float, z: float) -> float:
+	var c := cold_at(x, z) if cold_snow else 0.0
+	var hh := smoothstep(snow_height - 10.0, snow_height + 4.0, height_at(x, z))
+	return maxf(c, hh)
+
+
 func stone_at(x: float, z: float) -> float:
 	var z2 := _n_zone2.get_noise_2d(x, z) * 0.5 + 0.5
 	var zone_stone := smoothstep(0.6, 0.72, z2)
@@ -740,6 +958,8 @@ func is_wet_at(x: float, z: float, margin: float = 1.5) -> bool:
 		return false
 	if height_at(x, z) < water_level + 0.7:
 		return true
+	if highland_ponds_enabled and not is_nan(_highland_surface(x, z, margin)):
+		return true
 	if cycle_enabled and rivers != null:
 		return not is_nan(rivers.surface_at(x, z, margin))
 	return false
@@ -754,9 +974,22 @@ func river_flow_at(x: float, z: float) -> Vector3:
 
 ## [rivers, ponds] near a spot, for drawing them (water.gd).
 func rivers_near(x: float, z: float, radius: float) -> Array:
+	var res: Array = [[], []]
 	if cycle_enabled and water_enabled and rivers != null:
-		return rivers.near(x, z, radius)
-	return [[], []]
+		res = rivers.near(x, z, radius)
+	if highland_ponds_enabled and water_enabled:
+		var ps: Array = (res[1] as Array).duplicate()
+		var c0x := floori((x - radius) / highland_pond_spacing)
+		var c1x := floori((x + radius) / highland_pond_spacing)
+		var c0z := floori((z - radius) / highland_pond_spacing)
+		var c1z := floori((z + radius) / highland_pond_spacing)
+		for i in range(c0x, c1x + 1):
+			for j in range(c0z, c1z + 1):
+				var p := _highland_pond(i, j)
+				if p.z > 0.0:
+					ps.append({"x": p.x, "z": p.y, "r": p.z, "level": p.w, "depth": highland_pond_depth, "ring": 4.0, "kind": 0, "drain": float(_hp_drain.get(Vector2i(int(p.x), int(p.y)), 0.0))})
+		res = [res[0], ps]
+	return res
 
 
 ## A mountain RANGE: a long winding ridge (the line where a slow noise crosses zero), highest along its spine, with peaks and
@@ -800,8 +1033,12 @@ func height_at(x: float, z: float) -> float:
 				if h < target:
 					h = lerpf(h, target, 1.0 - smoothstep(0.0, bl, d))   # full height under the object, sloping back to the ground around it
 		i += 6
-	if not _edits.is_empty():
-		h += _edit_at(x, z)                              # ground the player has dug out or built up
+	if _has_edits:
+		var ed := _edit_at(x, z)                          # ground the player has dug out or built up
+		if ed < 0.0 and h > water_level + 0.3 and water_enabled:
+			h = maxf(h + ed, water_level + 0.3)           # digging never opens a pit down below the water, so no ground water floods it
+		else:
+			h += ed
 	return h
 
 
@@ -1219,6 +1456,18 @@ func _vertex_color(wx: float, wz: float, h: float, ny: float, w: PackedFloat32Ar
 			snow_w = maxf(snow_w, cold * 0.92 * (1.0 - rock_w * 0.5))
 			col = col.lerp(snow_color, snow_w)
 	var snow_out := snow_w
+	if _has_edits:
+		var dug := -_edit_at(wx, wz)
+		if dug > 0.4:                                          # a hole shows what is under the grass: earth, then stone, then dark bedrock
+			var sub := smoothstep(0.4, 1.2, dug)
+			col = col.lerp(dirt_color.darkened(0.15), sub)
+			_wmix(w, 0, sub)
+			var deep := smoothstep(3.5, 6.0, dug)
+			col = col.lerp(rock_color, deep)
+			_wmix(w, 2, deep)
+			var bed := smoothstep(max_dig_depth - 3.0, max_dig_depth - 0.5, dug)
+			col = col.lerp(Color(0.1, 0.1, 0.12), bed)
+			_wmix(w, 4, bed)
 	if _tint_k < 1.0:
 		col = Color.WHITE.lerp(col, _tint_k)
 	var lava_out := 0.0
@@ -2566,7 +2815,7 @@ class RiverNet extends RefCounted:
 				for id in pids:
 					var pd: Dictionary = ponds[id]
 					if Vector2(x - float(pd["x"]), z - float(pd["z"])).length() <= float(pd["r"]) + grow:
-						res = float(pd["level"])
+						res = float(pd["level"]) - float(pd.get("drain", 0.0))
 						break
 		mtx.unlock()
 		return res
@@ -2595,6 +2844,22 @@ class RiverNet extends RefCounted:
 
 
 	## True if a river or pond comes within about `rad` metres of (x, z). Always works out the rivers first (never skips).
+	func drain_pond_at(x: float, z: float, amount: float) -> bool:
+		if not _enter(x, z):
+			return false
+		var done := false
+		var pids = phash.get(_hk(floori(x / HC), floori(z / HC)))
+		if pids != null:
+			for id in pids:
+				var pd: Dictionary = ponds[id]
+				if Vector2(x - float(pd["x"]), z - float(pd["z"])).length() <= float(pd["r"]) + 1.5:
+					pd["drain"] = minf(float(pd.get("drain", 0.0)) + amount, float(pd["depth"]) * 0.85)
+					done = true
+					break
+		mtx.unlock()
+		return done
+
+
 	func near_river(x: float, z: float, rad: float) -> bool:
 		mtx.lock()
 		_ensure_region_locked(x, z)

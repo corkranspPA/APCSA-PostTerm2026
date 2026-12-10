@@ -12,7 +12,9 @@ extends CanvasLayer
 @export var hud_scale := 1.7                           # makes the bottom-left HUD bigger (1 = the old size)
 
 const SANDBOX := preload("sandbox.gd")
+const GRAPHICS := preload("graphics_boost.gd")
 @export var sandbox_enabled := true                    # digging, building, inventory and caves (sandbox.gd)
+@export var graphics_boost_enabled := true            # better lighting, shadows, ambient occlusion, bloom and crisper textures (graphics_boost.gd)
 var _stats: Node
 var _mana_bar: ProgressBar
 var _xp_bar: ProgressBar
@@ -56,6 +58,10 @@ func _ready() -> void:
 	_stats.stats_changed.connect(_update)
 	_stats.leveled_up.connect(func(l): _note.text = "Level %d! Press U to spend points" % l)
 	_update()
+	if graphics_boost_enabled:
+		var gb := Node.new()
+		gb.set_script(GRAPHICS)
+		add_child(gb)
 	if sandbox_enabled:
 		var sb := Node.new()
 		sb.set_script(SANDBOX)

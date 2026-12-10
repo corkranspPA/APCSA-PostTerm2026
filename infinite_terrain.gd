@@ -497,7 +497,8 @@ func _make_far_tree_mesh() -> ArrayMesh:
 	bark.albedo_color = far_tree_trunk_color
 	bark.roughness = 1.0
 	var leaf := StandardMaterial3D.new()
-	leaf.albedo_color = far_tree_crown_color
+	leaf.albedo_color = Color.WHITE
+	leaf.vertex_color_use_as_albedo = true                # the crown colour is set for each tree (pink, green or white with snow)
 	leaf.roughness = 1.0
 	leaf.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT_WRAP
 	m.surface_set_material(0, bark)
@@ -595,7 +596,7 @@ func _ft_collect() -> void:
 
 ## Worker thread: works out the trees of one cell. This repeats the real tree script's own rules (same seed, same spots,
 ## same chance, tree line, slope limit, size and turn), so each far tree stands exactly where its real twin will.
-## Returns 8 numbers per tree: x, y, z, yaw, scale, height stretch, and which real tree-script cell (x, z) the tree belongs to.
+## Returns 9 numbers per tree: x, y, z, yaw, scale, height stretch, which real tree-script cell (x, z) the tree belongs to, and its kind (0 sakura, 1 oak, +2 when snowy).
 func _ft_generate(key: Vector3i, here: Vector2) -> PackedFloat32Array:
 	var out := PackedFloat32Array()
 	var gn := _ft_gn
@@ -668,8 +669,11 @@ func _ft_try(x: float, z: float, yaw: float, sr: float, hr: float, keep_r: float
 		return none
 	if keep_r > dens * (1.0 - smoothstep(_f_line, _f_maxh, h)):
 		return none
+	var kind := 0.0
 	if terrain.has_method("oak_biome_at") and terrain.call("oak_biome_at", x, z) > 0.5:
-		return none                                                  # oak country has its own trees
+		if band < 0:
+			return none                                              # the real oaks stand here
+		kind = 1.0                                                   # far away, oak country gets green oaks
 	var hxp: float = terrain.height_at(x + 2.0, z)
 	var hxm: float = terrain.height_at(x - 2.0, z)
 	var hzp: float = terrain.height_at(x, z + 2.0)
@@ -689,7 +693,9 @@ func _ft_try(x: float, z: float, yaw: float, sr: float, hr: float, keep_r: float
 	var y := h - (0.1 + slope_t * 0.8 * s_real)                      # exactly where the real tree's roots will be
 	if band >= 0:
 		y = _ft_base_y(x, z, band)
-	return PackedFloat32Array([x, y, z, yaw, s_real * far_tree_scale * boost, hr, float(rkx), float(rkz)])
+	if terrain.has_method("snowy_at") and float(terrain.call("snowy_at", x, z)) > 0.45:
+		kind += 2.0                                                  # snowy land: white trees
+	return PackedFloat32Array([x, y, z, yaw, s_real * far_tree_scale * boost, hr, float(rkx), float(rkz), kind])
 
 
 ## The height a tree should stand at on the far ground: the height of the far tile that is actually drawn there (the tiles are
@@ -714,7 +720,7 @@ func _ft_base_y(x: float, z: float, band: int) -> float:
 
 
 func _ft_tree_xf(data: PackedFloat32Array, i: int, c: Vector2, hidden: bool) -> Transform3D:
-	var o := i * 8
+	var o := i * 9
 	var s := data[o + 4]
 	var b := Basis(Vector3.UP, data[o + 3]).scaled(Vector3(s, s * data[o + 5], s))
 	if hidden:
@@ -728,7 +734,7 @@ func _ft_install(key: Vector3i, data: PackedFloat32Array) -> void:
 		if k != key and k.y == key.y and k.z == key.z:
 			_ft_free_cell(k)
 			_ft_last.erase(k)
-	var n := data.size() / 8
+	var n := data.size() / 9
 	if n == 0:
 		_ft_cells[key] = null
 		return
@@ -736,9 +742,17 @@ func _ft_install(key: Vector3i, data: PackedFloat32Array) -> void:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = _ft_mesh
+	mm.use_colors = true
 	mm.instance_count = n
 	for i in n:
 		mm.set_instance_transform(i, _ft_tree_xf(data, i, c, false))
+		var kd := int(data[i * 9 + 8])
+		var col := far_tree_crown_color
+		if kd & 1:
+			col = Color(0.24, 0.38, 0.15).lerp(Color(0.34, 0.45, 0.17), fposmod(data[i * 9] * 0.137 + data[i * 9 + 2] * 0.071, 1.0))
+		if kd & 2:
+			col = Color(0.88, 0.91, 0.95)
+		mm.set_instance_color(i, col)
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
 	mmi.top_level = true
@@ -782,7 +796,7 @@ func _ft_hide_cell(key: Vector3i, here: Vector2, built: Dictionary) -> void:
 	for i in hid.size():
 		var hide := false
 		if near:
-			var rk := Vector2i(roundi(data[i * 8 + 6]), roundi(data[i * 8 + 7]))
+			var rk := Vector2i(roundi(data[i * 9 + 6]), roundi(data[i * 9 + 7]))
 			if built.has(rk):
 				var rc := Vector2((rk.x + 0.5) * _ft_real_cell, (rk.y + 0.5) * _ft_real_cell)
 				hide = rc.distance_squared_to(here) <= reach2

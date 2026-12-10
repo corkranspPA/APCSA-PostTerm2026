@@ -15,7 +15,7 @@ extends Node3D
 @export var foam_color := Color(0.92, 0.96, 1.0)
 @export var clarity := 0.9                              # lower = murkier water, you see less of the bottom
 @export var wave_scale := 1.0                           # ripple strength (the wind adds to it)
-@export var ocean_view_distance := 1600.0                # the sea / lake sheet fades out beyond this distance. Nothing is drawn as water far away
+@export var ocean_view_distance := 420.0                 # the sea / lake sheet fades out beyond this distance. Nothing is drawn as water far away
 @export var surface_size := 20000.0                     # the water sheet is this big and follows you, so oceans reach the horizon
 
 @export_group("Swimming")
@@ -103,8 +103,8 @@ void fragment() {
 		thick = 6.0;
 	}
 
-	float depth_k = 1.0 - exp(-thick * (0.35 - clarity * 0.25));
-	vec3 col = mix(shallow_color, deep_color, clamp(depth_k, 0.0, 1.0));
+	float depth_k = smoothstep(0.0, 9.0, thick);                                  // a long, soft change from shallow to deep colour: no hard lines
+	vec3 col = mix(shallow_color, deep_color, depth_k * 0.85);
 
 	float foam_n = texture(normal_b, wpos / 3.0 + vec2(tm * 0.02)).x;
 	float shore = 1.0 - smoothstep(0.0, 0.55 + 0.25 * sin(tm * 0.9 + wpos.x * 0.3), thick);
@@ -121,7 +121,7 @@ void fragment() {
 	ROUGHNESS = mix(ROUGHNESS, 0.16, ice);
 	SPECULAR = mix(SPECULAR, 0.85, ice);
 	ALPHA = mix(ALPHA, 0.95, ice);
-	ALPHA *= 1.0 - smoothstep(view_limit * 0.7, view_limit, length(VERTEX));     // no sea drawn far away
+	ALPHA *= 1.0 - smoothstep(view_limit * 0.55, view_limit, length(VERTEX));     // no sea drawn far away
 }
 """
 
@@ -182,11 +182,11 @@ void fragment() {
 	if (!FRONT_FACING) {
 		thick = 3.0;
 	}
-	float depth_k = 1.0 - exp(-thick * (0.45 - clarity * 0.25));
-	vec3 col = mix(shallow_color, deep_color, clamp(depth_k, 0.0, 1.0) * 0.85);
+	float depth_k = smoothstep(0.0, 9.0, thick);
+	vec3 col = mix(shallow_color, deep_color, depth_k * 0.85);
 
 	float streak = texture(normal_b, vec2(lat * 1.7, along * 0.35 - tm * spd * 0.35)).x;
-	float edge = smoothstep(1.0, 0.6, abs(lat));
+	float edge = mix(smoothstep(1.0, 0.6, abs(lat)), 1.0, still);        // (a still pool has no river banks to fade towards)
 	float shore = 1.0 - smoothstep(0.0, 0.5, thick);
 	float foam = clamp(v_steep * (0.35 + streak * 1.1) + shore * smoothstep(0.35, 0.65, streak) * 0.8 + (1.0 - edge) * 0.25 * streak, 0.0, 1.0);
 
@@ -421,6 +421,9 @@ func _make_overlay() -> void:
 	_layer.add_child(_under)
 
 
+var _water_ver := 0
+
+
 func _process(delta: float) -> void:
 	_t += delta
 	_find_timer -= delta
@@ -444,6 +447,8 @@ func _process(delta: float) -> void:
 	# the sheet follows the camera in whole steps, so the ripples (which are tied to the world) never slide
 	var snap := 64.0
 	_mesh.global_position = Vector3(snappedf(cp.x, snap), _level, snappedf(cp.z, snap))
+	if cam != null and cp.y < float(terrain.call("height_at", cp.x, cp.z)) - 0.4:
+		_mesh.visible = false                                  # underground (in a cave or a dug tunnel): no water sheet down here
 
 	var wind := 0.0
 	var rain := 0.0
@@ -453,6 +458,10 @@ func _process(delta: float) -> void:
 	_mat.set_shader_parameter("tm", _t)
 	_mat.set_shader_parameter("wave", wave_scale * (0.8 + clampf(wind / 14.0, 0.0, 1.5)))
 	_mat.set_shader_parameter("rain", clampf(rain, 0.0, 1.0))
+	var wv := int(terrain.get("water_version")) if terrain.get("water_version") != null else 0
+	if wv != _water_ver:
+		_water_ver = wv
+		_refresh_rivers(cp)
 	_process_rivers(delta, cp)
 
 	# under the surface: a blue-green tint, and denser fog
@@ -478,6 +487,9 @@ func _update_ice(delta: float) -> void:
 		var sc = weather.get("snow_cover")
 		var snow := clampf(float(sc), 0.0, 1.0) if sc != null else 0.0
 		target = smoothstep(freeze_snow_level, minf(freeze_snow_level + 0.2, 1.0), snow) if snow > 0.0 else 0.0
+	if freezing and terrain != null and terrain.has_method("cold_at") and player != null and is_instance_valid(player):
+		var pp := (player as Node3D).global_position
+		target = maxf(target, smoothstep(0.25, 0.7, float(terrain.call("cold_at", pp.x, pp.z))))   # cold regions keep their water frozen
 	if force_ice:
 		target = 1.0
 	ice_amount = move_toward(ice_amount, target, delta / maxf(freeze_seconds, 0.1))
@@ -823,7 +835,7 @@ func _make_particles() -> void:
 		pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
 		pm.emission_box_extents = Vector3(2.0, 0.2, 2.0)
 		pm.direction = Vector3(0, 1, 0)
-		pm.spread = 55.0
+		pm.spread = 22.0
 		pm.initial_velocity_min = 1.0
 		pm.initial_velocity_max = 3.2
 		pm.gravity = Vector3(0, -0.4, 0)
@@ -914,6 +926,9 @@ func _refresh_rivers(cp: Vector3) -> void:
 			pi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			add_child(pi)
 			_pond_nodes[key] = pi
+			pi.set_meta("lv", float(pd["level"]) - float(pd.get("drain", 0.0)))
+		var pn := _pond_nodes[key] as MeshInstance3D
+		pn.position.y = (float(pd["level"]) - float(pd.get("drain", 0.0))) - float(pn.get_meta("lv"))       # a drained pond's water sinks
 		if int(pd["kind"]) == 1 and Vector2(float(pd["x"]) - cp.x, float(pd["z"]) - cp.z).length() < 90.0:
 			_springs.append(Vector3(float(pd["x"]), float(pd["level"]), float(pd["z"])))
 	for key in _pond_nodes.keys():
@@ -933,14 +948,14 @@ func _place_particles(cp: Vector3) -> void:
 			break
 		var drop: float = c[3]
 		var hw: float = c[4]
-		var wide := hw * 0.9 + 0.6
+		var wide := hw * 0.75 + 0.3
 		for k in (2 if drop >= 6.0 and slot + 1 < _mist.size() else 1):
 			var p := _mist[slot] as GPUParticles3D
 			var pm := p.process_material as ParticleProcessMaterial
 			var up := 0.0 if k == 0 else clampf(drop * 0.35, 1.5, 6.0)
 			p.global_position = Vector3(c[0], c[1] + 0.4 + up + water_rise, c[2])
 			pm.emission_box_extents = Vector3(wide, 0.3, wide)
-			pm.initial_velocity_max = clampf(1.5 + drop * 0.6, 2.5, 7.5)
+			pm.initial_velocity_max = clampf(1.0 + drop * 0.3, 1.5, 4.0)
 			pm.scale_max = clampf(1.4 + drop * 0.18, 1.8, 4.5)
 			p.amount = 36
 			p.emitting = waterfall_mist
@@ -1158,7 +1173,7 @@ func _make_cliff_nodes(c: Array) -> Array:
 		out.append(mi)
 
 	# the foam pool where the water lands
-	var fr := hw * 1.7 + 2.0 + (drop * 0.12 if big else 0.0)
+	var fr := hw * 1.05 + 0.7 + (drop * 0.03 if big else 0.0)      # the foam stays about as wide as the fall itself
 	var fm := ArrayMesh.new()
 	var fv := PackedVector3Array()
 	var fu := PackedVector2Array()
