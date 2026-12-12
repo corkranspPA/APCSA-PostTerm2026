@@ -6,7 +6,7 @@ static func stats(tree: SceneTree) -> Node:
 	var n := tree.root.get_node_or_null("PlayerStats")
 	if n == null:
 		n = (load("res://player_stats.gd") as GDScript).new()
-		tree.root.add_child(n)
+		tree.root.add_child.call_deferred(n)
 	return n
 
 

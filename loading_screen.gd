@@ -36,6 +36,8 @@ var _t := 0.0
 var _peak := 1
 var _done := false
 var _dots := 0.0
+var _lap := 0.0
+@export var lap_time := 5.0                             # seconds for the bar to fill; if the game still isn't loaded it starts over
 
 
 func _ready() -> void:
@@ -140,7 +142,12 @@ func _process(delta: float) -> void:
 	var target := 1.0 - float(pend) / float(_peak)
 	if terrain == null:
 		target = minf(_t / min_time, 1.0)
-	_bar.value = lerpf(_bar.value, maxf(target, minf(_t / max_time, 0.9) * 0.3), minf(delta * 6.0, 1.0))
+	_lap += delta
+	if _lap >= lap_time:
+		_lap = 0.0                                          # bar filled but still loading: back to the start
+		_bar.value = 0.0
+	else:
+		_bar.value = maxf(_bar.value, _lap / lap_time)
 	_dots += delta
 	if _label != null:
 		_label.text = title + ".".repeat(int(_dots * 2.0) % 4)

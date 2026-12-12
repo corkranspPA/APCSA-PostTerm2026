@@ -274,15 +274,3 @@ script = ExtResource("33_4k2k6")
 
 [node name="player hud" type="CanvasLayer" parent="." unique_id=62232719]
 script = ExtResource("24_1u8w0")
-open_action = null
-open_key = null
-mana_color = null
-xp_color = null
-apply_stats_on_start = null
-margin = null
-bar_width = null
-hud_scale = null
-sandbox_enabled = null
-autosave_seconds = null
-pause_menu_enabled = null
-title_scene = null

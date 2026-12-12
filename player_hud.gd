@@ -13,7 +13,9 @@ extends CanvasLayer
 
 const SANDBOX := preload("sandbox.gd")
 const GRAPHICS := preload("graphics_boost.gd")
+const MUSIC := preload("music_player.gd")
 @export var sandbox_enabled := true                    # digging, building, inventory and caves (sandbox.gd)
+@export var music_enabled := true                       # the game tune (music_player.gd + game_theme.ogg); M mutes it
 @export var graphics_boost_enabled := true            # better lighting, shadows, ambient occlusion, bloom and crisper textures (graphics_boost.gd)
 var _stats: Node
 var _mana_bar: ProgressBar
@@ -58,6 +60,10 @@ func _ready() -> void:
 	_stats.stats_changed.connect(_update)
 	_stats.leveled_up.connect(func(l): _note.text = "Level %d! Press U to spend points" % l)
 	_update()
+	if music_enabled:
+		var mu := Node.new()
+		mu.set_script(MUSIC)
+		add_child(mu)
 	if graphics_boost_enabled:
 		var gb := Node.new()
 		gb.set_script(GRAPHICS)
